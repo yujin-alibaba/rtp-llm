@@ -1,3 +1,4 @@
+import os
 from typing import Any, Optional
 
 import torch
@@ -775,7 +776,6 @@ class PyFlashinferDecodeImpl(FMHAImplBase):
         # Create implementations
         self.need_rope_kv_cache = attn_configs.need_rope_kv_cache
         self.fmha_impl = PyFlashinferDecodeAttnOp(attn_configs, attn_inputs)
-        self.rope_impl = FusedRopeKVCacheDecodeOp(attn_configs)
         self.attn_configs = attn_configs
 
         # Store input info
@@ -784,12 +784,38 @@ class PyFlashinferDecodeImpl(FMHAImplBase):
         self.fmha_params = rtp_llm_ops.FlashInferMlaAttnParams()
         self.fmha_impl.set_params(self.fmha_params)
         self.fmha_impl.prepare(attn_inputs)
-        self.rope_params = self.rope_impl.prepare(attn_inputs)
+        # The legacy rtp-kernel wheel has no SM120 block-offset conversion.
+        # Reuse the FlashInfer HND page table and RoPE path used in prefill.
+        self.separate_kv = (
+            os.getenv("RQ_SM120_FLASHINFER_DECODE_KV") == "1"
+            and self.need_rope_kv_cache
+            and torch.cuda.get_device_capability() == (12, 0)
+        )
+        if self.separate_kv:
+            if (
+                attn_configs.rope_config.style == RopeStyle.No
+                or self.fmha_impl.kv_cache_dtype != KvCacheDataType.BASE
+            ):
+                raise ValueError("SM120 split decode requires RoPE and unquantized KV")
+            self.decode_rotary = MhaRotaryEmbeddingOp(attn_configs)
+            self.decode_rotary.set_params(self.fmha_params)
+            self.decode_writer = KVCacheWriteOp(
+                attn_configs.kv_head_num,
+                attn_configs.size_per_head,
+                attn_configs.kernel_tokens_per_block,
+            )
+            self.decode_writer.set_params(self.fmha_params)
+        else:
+            self.rope_impl = FusedRopeKVCacheDecodeOp(attn_configs)
+            self.rope_params = self.rope_impl.prepare(attn_inputs)
         self.write_cache_store_impl = common.create_write_cache_store_impl(attn_inputs)
 
     def prepare_cuda_graph(self, attn_inputs: PyAttentionInputs) -> None:
         """Prepare for CUDA graph replay; only updates buffer contents, no plan()."""
         self.fmha_impl.prepare_for_cuda_graph_replay(attn_inputs)
+        if self.separate_kv:
+            # fill_params also updates positions_d and batch_indice_d in place.
+            return
         # Update rope params for correct position encoding during cuda graph replay
         new_rope_params = self.rope_impl.prepare(attn_inputs)
         common.copy_kv_cache_offset(
@@ -812,7 +838,10 @@ class PyFlashinferDecodeImpl(FMHAImplBase):
         layer_idx: int = 0,
     ) -> torch.Tensor:
         # Apply RoPE and KV Cache processing
-        if self.need_rope_kv_cache:
+        if self.separate_kv:
+            qkv, key, value = self.decode_rotary.forward(qkv)
+            self.decode_writer.forward(key, value, kv_cache)
+        elif self.need_rope_kv_cache:
             qkv = self.rope_impl.forward(qkv, kv_cache, self.rope_params)
 
         # Apply write cache store if needed
