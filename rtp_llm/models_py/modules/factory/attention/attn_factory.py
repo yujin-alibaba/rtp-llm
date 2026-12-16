@@ -109,6 +109,9 @@ def _is_fmha_impl_disabled(
         return fmha_config.disable_flash_infer or not fmha_config.enable_trt_fmha
     if impl_class_name == "Sm120TRTPagedMHAImpl":
         return fmha_config.disable_flash_infer or not fmha_config.enable_paged_trt_fmha
+    # Independent of the legacy SM90 C++ XQA switch.
+    if impl_class_name == "Sm120XQADecodeImpl":
+        return fmha_config.disable_flash_infer
     # XQA implementations
     if "XQA" in impl_class_name:
         return not fmha_config.enable_xqa

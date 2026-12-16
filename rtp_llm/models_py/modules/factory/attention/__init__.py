@@ -56,6 +56,7 @@ else:
         )
         from rtp_llm.models_py.modules.factory.attention.cuda_impl.py_flashinfer_mha import (
             PyFlashinferDecodeImpl,
+            Sm120XQADecodeImpl,
             PyFlashinferPagedPrefillImpl,
             PyFlashinferPrefillImpl,
         )
@@ -88,7 +89,7 @@ else:
                 TRTPagedMHAImpl,
             ]
         )
-        DECODE_MHA_IMPS.extend([FlashInferTRTLLMDecodeImpl])
+        DECODE_MHA_IMPS.extend([Sm120XQADecodeImpl, FlashInferTRTLLMDecodeImpl])
         DECODE_MHA_IMPS.append(get_xqa_impl())
 
         from rtp_llm.models_py.modules.factory.attention.cuda_mla_impl.flashinfer_mla_wrapper import (

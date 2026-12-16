@@ -10,6 +10,7 @@ from base_attention_test import BaseAttentionTest, compare_tensors
 
 from rtp_llm.models_py.modules.factory.attention.cuda_impl.py_flashinfer_mha import (
     PyFlashinferDecodeAttnOp,
+    _Sm120XQAOp,
 )
 from rtp_llm.ops.compute_ops import PyAttentionInputs, fill_mla_params, get_typemeta, rtp_llm_ops
 
@@ -188,6 +189,26 @@ class TestPyFlashinferDecodeAttnOp(BaseAttentionTest):
         logging.info(
             f"✓ Test passed: batch_size={batch_size}, sequence_lengths={sequence_lengths}"
         )
+
+    def test_sm120_bf16_xqa(self):
+        if torch.cuda.get_device_capability() != (12, 0):
+            self.skipTest("requires SM120 image with BF16 XQA cache")
+        cfg = self._create_config(
+            head_num=16, head_num_kv=8, size_per_head=128, seq_size_per_block=64
+        ).attn_configs
+        for lengths in ([1], [63, 64, 65, 127, 128, 129], [737] * 100):
+            batch = len(lengths)
+            inputs = self._create_attention_inputs(batch, lengths, 64, torch.bfloat16)
+            pages = self._calculate_total_blocks(lengths, 64)
+            kv, _, _ = self._create_kv_cache(pages, 64, 8, 128, dtype=torch.bfloat16)
+            q = torch.randn(batch, 16, 128, device="cuda", dtype=torch.bfloat16)
+            results = []
+            for cls in (PyFlashinferDecodeAttnOp, _Sm120XQAOp):
+                op = cls(cfg, inputs)
+                op.set_params(rtp_llm_ops.FlashInferMlaAttnParams())
+                params = op.prepare(inputs)
+                results.append(op.forward(q, kv, params))
+            torch.testing.assert_close(results[1], results[0], rtol=0.02, atol=0.02)
 
     def test_single_batch_decode(self):
         """Test decode for a single batch"""

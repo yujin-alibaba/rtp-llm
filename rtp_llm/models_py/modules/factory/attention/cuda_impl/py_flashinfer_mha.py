@@ -1,4 +1,6 @@
+import logging
 import os
+from functools import lru_cache
 from typing import Any, Optional
 
 import torch
@@ -767,6 +769,8 @@ class PyFlashinferDecodeAttnOp(object):
 
 
 class PyFlashinferDecodeImpl(FMHAImplBase):
+    decode_op = PyFlashinferDecodeAttnOp
+
     def __init__(
         self,
         attn_configs: AttentionConfigs,
@@ -775,7 +779,7 @@ class PyFlashinferDecodeImpl(FMHAImplBase):
     ) -> None:
         # Create implementations
         self.need_rope_kv_cache = attn_configs.need_rope_kv_cache
-        self.fmha_impl = PyFlashinferDecodeAttnOp(attn_configs, attn_inputs)
+        self.fmha_impl = self.decode_op(attn_configs, attn_inputs)
         self.attn_configs = attn_configs
 
         # Store input info
@@ -851,3 +855,102 @@ class PyFlashinferDecodeImpl(FMHAImplBase):
 
         # Execute FMHA forward
         return self.fmha_impl.forward(qkv, kv_cache, self.fmha_params)
+
+
+@lru_cache(maxsize=1)
+def _load_sm120_xqa():
+    from flashinfer.jit.xqa import gen_xqa_module
+    from flashinfer.xqa import get_xqa_module, xqa
+
+    bf16 = torch.bfloat16
+    args = (bf16, bf16, 64, 128, 2, False, bf16, 1)
+    # Refuse to JIT during serving. The factory can fall back before KV writes.
+    if not gen_xqa_module(*args).is_aot:
+        raise RuntimeError("missing SM120 BF16 XQA cache")
+    get_xqa_module(*args)
+    return xqa
+
+
+@lru_cache(maxsize=1)
+def _log_xqa_call():
+    if os.getenv("RQ_SM120_LOG_BACKEND") == "1":
+        logging.warning("RQ SM120 XQA dispatched BF16 HND 16/8/128 page=64")
+
+
+class _Sm120XQAOp:
+    """Use the same HND pages and lengths as FlashInfer RoPE and KV append."""
+
+    def __init__(self, cfg, inputs):
+        self.xqa = _load_sm120_xqa()
+        self.kv_cache_dtype = cfg.kv_cache_dtype
+        self.table = inputs.kv_cache_kernel_block_id_device.contiguous()
+        self.workspace = torch.empty(
+            DEFAULT_PY_FLASHINFER_WORKSPACE_SIZE_MB * 1024**2,
+            dtype=torch.uint8, device=self.table.device,
+        )
+        self.semaphores = torch.zeros(
+            self.table.size(0) * cfg.kv_head_num, dtype=torch.uint32, device=self.table.device
+        )
+
+    def set_params(self, params):
+        self.params = params
+
+    def prepare(self, inputs):
+        self.params.fill_params(
+            inputs.prefix_lengths, inputs.sequence_lengths, inputs.input_lengths,
+            inputs.kv_cache_kernel_block_id_host, 64, forbid_realloc=False,
+        )
+        # fill_params includes the just-appended token. Reinterpret nonnegative
+        # int32 lengths as uint32 without a host sync or a second increment.
+        self.lengths = self.params.kvlen_d.view(torch.uint32).view(-1, 1)
+        if self.lengths.size(0) != self.table.size(0):
+            raise ValueError("SM120 XQA requires one page row per decoded beam")
+        return self.params
+
+    def forward(self, q, kv_cache, params):
+        # Beam search is already flattened by the scheduler. XQA sees beam_width=1.
+        q = q.reshape(self.table.size(0), 1, 16, 128).contiguous()
+        pages = common.reshape_paged_kv_cache(kv_cache.kv_cache_base, 8, 64, 128)
+        if (q.dtype != torch.bfloat16 or pages.dtype != q.dtype
+                or pages.shape[1:] != (2, 8, 64, 128)
+                or pages.device != q.device or self.table.device != q.device):
+            raise ValueError("SM120 XQA expected BF16 HND cache on the query device")
+        out = torch.empty_like(q)
+        self.xqa(
+            q=q, k_cache=pages[:, 0], v_cache=pages[:, 1],
+            k_sf_cache=None, v_sf_cache=None, page_table=self.table,
+            seq_lens=self.lengths, output=out, workspace_buffer=self.workspace,
+            semaphores=self.semaphores, num_kv_heads=8, page_size=64,
+            kv_layout="HND", nb_sub_seq_per_seq=1, use_qgmma=False,
+        )
+        _log_xqa_call()
+        return out.squeeze(1)
+
+
+class Sm120XQADecodeImpl(PyFlashinferDecodeImpl):
+    decode_op = _Sm120XQAOp
+
+    def support_cuda_graph(self):
+        return False
+
+    @staticmethod
+    def support(cfg, inputs):
+        if (os.getenv("RQ_SM120_XQA") != "1"
+                or os.getenv("RQ_SM120_FLASHINFER_DECODE_KV") != "1"
+                or inputs.is_prefill or inputs.is_cuda_graph or inputs.is_s_padded
+                or torch.cuda.get_device_capability() != (12, 0)
+                or cfg.use_mla or not cfg.need_rope_kv_cache
+                or cfg.rope_config.style == RopeStyle.No
+                or cfg.kv_cache_dtype != KvCacheDataType.BASE
+                or get_scalar_type(inputs.dtype) != torch.bfloat16
+                or (cfg.head_num, cfg.kv_head_num, cfg.size_per_head,
+                    cfg.kernel_tokens_per_block) != (16, 8, 128, 64)):
+            return False
+        table = inputs.kv_cache_kernel_block_id_device
+        host = inputs.kv_cache_kernel_block_id_host
+        return (
+            table is not None and host is not None and table.is_cuda
+            and table.dtype == host.dtype == torch.int32 and table.ndim == 2
+            and table.shape == host.shape and table.size(1) > 0
+            and 0 < table.size(0) == inputs.sequence_lengths.numel() <= 65535
+        )
