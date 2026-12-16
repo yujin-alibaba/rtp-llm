@@ -63,6 +63,10 @@ cc_library(
 
 cc_library(
     name = "trt_v2_attn",
+    local_defines = select({
+        "//3rdparty/contextFusedMultiHeadAttention:rq_trt_sm120": ["RQ_HAS_TRT_SM120"],
+        "//conditions:default": [],
+    }),
     srcs = [
         "cufmha/TrtV2FmhaRunner.cc",
         "cufmha/TRTAttn.cc",

@@ -36,13 +36,14 @@ TrtV2FmhaRunner::TrtV2FmhaRunner(const TrtV2FmhaRunnerConfig& config,
     q_scaling_(config.q_scaling / config.softmax_extra_scale),
     stream_(stream) {
 
-    // The bundled TRT cubins exclude SM120. Let the attention factory try FlashInfer.
+#ifndef RQ_HAS_TRT_SM120
     if (get_sm() == tensorrt_llm::kernels::kSM_120) {
         support_trt_v2_fmha_       = false;
         support_trt_v2_paged_fmha_ = false;
         return;
     }
 
+#endif
     // 初始化 TRT V2 FMHA
     support_trt_v2_fmha_       = initTrtV2FmhaAndCheckSupport();
     support_trt_v2_paged_fmha_ = initTrtV2FmhaPagedAndCheckSupport();

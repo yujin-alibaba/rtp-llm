@@ -123,6 +123,25 @@ cc_library(
     alwayslink = True
 )
 
+# Include the generated SM120 entry points only in the SM12x build.
+config_setting(
+    name = "rq_trt_sm120",
+    define_values = {"rq_trt_sm120": "true"},
+)
+
+sm120_defines = select({
+    ":rq_trt_sm120": [],
+    "//conditions:default": ["-DEXCLUDE_SM_120=1"],
+})
+
+cc_library(
+    name = "context_attention_kernels_sm120",
+    srcs = glob(["fmha_v2_cu/*sm120.cu"]),
+    deps = [":fmha_v2_impl_src_header"],
+    copts = base_cuda_copts + ["--cuda-include-ptx=sm_120", "--cuda-gpu-arch=sm_120"],
+    alwayslink = True,
+)
+
 cc_library(
     name = "fmha_v2_cubin",
     hdrs = glob([
@@ -134,7 +153,7 @@ cc_library(
     deps = [
         ":fmha_v2_impl_src_header",
     ],
-    copts = copts() + ["-DEXCLUDE_SM_100=1", "-DEXCLUDE_SM_120=1"],
+    copts = copts() + ["-DEXCLUDE_SM_100=1"] + sm120_defines,
     visibility = ["//visibility:public"],
     alwayslink = True,
 )
@@ -155,7 +174,10 @@ cc_library(
             ":context_attention_kernels_sm90",
         ],
         "//conditions:default": [],
+    }) + select({
+        ":rq_trt_sm120": [":context_attention_kernels_sm120"],
+        "//conditions:default": [],
     }),
-    copts = cuda_copts() + ["-DEXCLUDE_SM_100=1", "-DEXCLUDE_SM_120=1"],
+    copts = cuda_copts() + ["-DEXCLUDE_SM_100=1"] + sm120_defines,
     visibility = ["//visibility:public"],
 )

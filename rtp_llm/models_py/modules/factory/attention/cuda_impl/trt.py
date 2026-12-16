@@ -1,3 +1,4 @@
+import os
 from typing import Optional
 
 import torch
@@ -15,6 +16,67 @@ from rtp_llm.ops.compute_ops import (
     cuda_graph_copy_large2small,
     cuda_graph_copy_small2large,
 )
+
+
+from rtp_llm.models_py.modules.factory.attention.cuda_impl.py_flashinfer_mha import (
+    PyFlashinferPagedPrefillImpl,
+    PyFlashinferPrefillImpl,
+)
+from rtp_llm.ops import KvCacheDataType
+
+
+class _Sm120TrtAttention:
+    """TRT attention only. Reuse the FlashInfer prefill RoPE and KV writer."""
+
+    def __init__(self, cfg, paged):
+        self.page_size = cfg.kernel_tokens_per_block
+        self.op = TRTPagedAttnOp(cfg) if paged else TRTAttnOp(cfg)
+
+    def set_params(self, params):
+        self.shared = params
+
+    def prepare(self, inputs):
+        blocks = inputs.kv_cache_kernel_block_id_host
+        if blocks is None:
+            blocks = torch.empty(0, dtype=torch.int32)
+        self.shared.fill_params(
+            inputs.prefix_lengths, inputs.sequence_lengths, inputs.input_lengths,
+            blocks, self.page_size,
+        )
+        self.params = self.op.prepare(inputs)
+
+    def forward(self, qkv, kv_cache):
+        return self.op.forward(qkv, kv_cache, self.params)
+
+
+def _sm120_trt_supported(cfg, inputs, paged):
+    if (os.getenv("RQ_SM120_TRT_PREFILL") != "1"
+            or torch.cuda.get_device_capability() != (12, 0)
+            or inputs.is_cuda_graph
+            or inputs.is_s_padded
+            or cfg.kv_cache_dtype != KvCacheDataType.BASE
+            or not cfg.need_rope_kv_cache):
+        return False
+    op = TRTPagedAttnOp if paged else TRTAttnOp
+    return op(cfg).support(inputs)
+
+
+class Sm120TRTMHAImpl(PyFlashinferPrefillImpl):
+    @staticmethod
+    def support(attn_configs, attn_inputs):
+        return _sm120_trt_supported(attn_configs, attn_inputs, False)
+
+    def _create_fmha_impl(self, attn_configs, attn_inputs):
+        return _Sm120TrtAttention(attn_configs, False)
+
+
+class Sm120TRTPagedMHAImpl(PyFlashinferPagedPrefillImpl):
+    @staticmethod
+    def support(attn_configs, attn_inputs):
+        return _sm120_trt_supported(attn_configs, attn_inputs, True)
+
+    def _create_fmha_impl(self, attn_configs, attn_inputs):
+        return _Sm120TrtAttention(attn_configs, True)
 
 
 class TRTMHAImpl(FMHAImplBase):
@@ -47,6 +109,9 @@ class TRTMHAImpl(FMHAImplBase):
     def support(
         cls, attn_configs: AttentionConfigs, attn_inputs: PyAttentionInputs
     ) -> bool:
+        # SM120 lacks the legacy rtp-kernel fused RoPE/offset conversion.
+        if torch.cuda.get_device_capability() == (12, 0):
+            return False
         # Create temporary instance to check support
         fmha_impl = TRTAttnOp(attn_configs)
         return fmha_impl.support(attn_inputs)
@@ -150,6 +215,9 @@ class TRTPagedMHAImpl(FMHAImplBase):
     def support(
         cls, attn_configs: AttentionConfigs, attn_inputs: PyAttentionInputs
     ) -> bool:
+        # SM120 lacks the legacy rtp-kernel fused RoPE/offset conversion.
+        if torch.cuda.get_device_capability() == (12, 0):
+            return False
         # Create temporary instance to check support
         fmha_impl = TRTPagedAttnOp(attn_configs)
         return fmha_impl.support(attn_inputs)

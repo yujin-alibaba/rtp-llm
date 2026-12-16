@@ -1,4 +1,6 @@
 import logging
+import os
+from functools import lru_cache
 from typing import Callable, Dict, List, Optional, Union
 
 from rtp_llm.model_loader.model_weight_info import ModelWeights
@@ -82,6 +84,12 @@ def get_mla_impl(
     raise Exception(f"can not find mla type")
 
 
+@lru_cache(maxsize=32)
+def _log_backend(stage: str, backend: str) -> None:
+    if os.getenv("RQ_SM120_LOG_BACKEND") == "1":
+        logging.warning("RQ attention selected stage=%s backend=%s", stage, backend)
+
+
 def _is_fmha_impl_disabled(
     impl_class_name: str, fmha_config: Optional[FMHAConfig]
 ) -> bool:
@@ -97,6 +105,10 @@ def _is_fmha_impl_disabled(
     if fmha_config is None:
         return False
 
+    if impl_class_name == "Sm120TRTMHAImpl":
+        return fmha_config.disable_flash_infer or not fmha_config.enable_trt_fmha
+    if impl_class_name == "Sm120TRTPagedMHAImpl":
+        return fmha_config.disable_flash_infer or not fmha_config.enable_paged_trt_fmha
     # XQA implementations
     if "XQA" in impl_class_name:
         return not fmha_config.enable_xqa
@@ -168,6 +180,7 @@ def get_fmha_impl(
         try:
             instance = impl(attn_configs, attn_inputs, parallelism_config)
             if not is_cuda_graph or instance.support_cuda_graph():
+                _log_backend("prefill" if attn_inputs.is_prefill else "decode", impl_class_name)
                 return instance
 
         except Exception as e:

@@ -60,6 +60,8 @@ else:
             PyFlashinferPrefillImpl,
         )
         from rtp_llm.models_py.modules.factory.attention.cuda_impl.trt import (
+            Sm120TRTMHAImpl,
+            Sm120TRTPagedMHAImpl,
             TRTMHAImpl,
             TRTPagedMHAImpl,
         )
@@ -78,6 +80,8 @@ else:
                 HeadWisePrefillImpl,
                 FlashInferTRTLLMSpecDecodeImpl,
                 FlashInferTRTLLMPrefillImpl,
+                Sm120TRTMHAImpl,
+                Sm120TRTPagedMHAImpl,
                 TRTMHAImpl,
                 PyFlashinferPrefillImpl,
                 PyFlashinferPagedPrefillImpl,
