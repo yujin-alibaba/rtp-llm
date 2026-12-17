@@ -1,3 +1,4 @@
+import os
 from typing import Any, Dict, Optional
 
 import torch
@@ -119,13 +120,30 @@ class Qwen3Model(GptModelBase):
             weights.get_global_weight(W.final_ln_gamma), eps=config.layernorm_eps
         )
 
+        self.rq_fp8_phase = None
+        if os.getenv("RQ_FP8_ENABLE") == "1":
+            if parallelism_config.tp_size != 1 or parallelism_config.pp_size != 1:
+                raise ValueError("RQ FP8 plans require a single GPU")
+            from rtp_llm.models_py.model_desc.rq_fp8 import build_plan
+
+            self.rq_fp8_phase, plan = build_plan(self)
+            if self.rq_fp8_phase == "all":
+                self.layers = plan
+            else:
+                self.rq_fp8_layers = plan
+
     def forward(self, inputs: PyModelInputs, fmha_impl: Any = None) -> PyModelOutputs:
         input_ids: torch.Tensor = inputs.input_ids
         inputs_embeds = self.embed_tokens(input_ids)
         hidden_states = inputs_embeds
         if fmha_impl is None:
             fmha_impl = self.prepare_fmha_impl(inputs)
-        for i, decoder_layer in enumerate(self.layers[: self.layer_num]):
+        layers = self.layers
+        if self.rq_fp8_phase in ("prefill", "decode") and (
+            bool(inputs.attention_inputs.is_prefill) == (self.rq_fp8_phase == "prefill")
+        ):
+            layers = self.rq_fp8_layers
+        for i, decoder_layer in enumerate(layers[: self.layer_num]):
             select_block_map_for_layer(inputs.attention_inputs, i)
             hidden_states = decoder_layer(
                 hidden_states,

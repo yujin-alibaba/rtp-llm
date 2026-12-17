@@ -2,6 +2,7 @@ import copy
 import math
 import functools
 import logging
+import os
 from typing import Any, Dict, List, Optional, Union
 
 import torch
@@ -544,6 +545,21 @@ class Fp8PerTensorCompressedWeight(CompositeWeight, QuantWeight):
 
         kernel_weight = processed_res[self.kernel.name]
         weight_scale_name = self.FP8_SCALE_MAP.get(self.kernel.name)
+
+        # Already packed with one scale shared across the fused shards.
+        # Never reinterpret independently scaled checkpoint tensors.
+        if (
+            os.getenv("RQ_FP8_SHARED_SCALES") == "1"
+            and self.dynamic
+            and self.kernel.name in (W.ffn_w13, W.attn_qkv_w)
+        ):
+            scales = processed_res[weight_scale_name].reshape(-1)
+            if not scales.numel() or not torch.all(
+                torch.isfinite(scales) & (scales > 0) & (scales == scales[0])
+            ):
+                raise ValueError("RQ FP8 requires equal positive finite shard scales")
+            processed_res[weight_scale_name] = scales[:1].contiguous()
+            return processed_res
 
         input_scale_r_str, _ = self.FP8_ACT_SCALE_MAP.get(self.kernel.name)[1]
         intput_scale_str, _ = self.FP8_ACT_SCALE_MAP.get(self.kernel.name)[0]
