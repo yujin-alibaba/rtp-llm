@@ -693,6 +693,13 @@ def _rq_cascade_merge():
     return module.merge_state_in_place
 
 
+def _rq_cascade_page_supported(size):
+    # Page size is an engine setting, never change the cache layout here.
+    return size == 64 or (
+        size in (16, 32) and os.getenv("RQ_SM120_SMALL_PAGE_CASCADE") == "1"
+    )
+
+
 class RqCascadeDecodeGraph:
     """Run shared-prefix FA2 and Paged Decode tail in a fixed Decode Graph bucket."""
 
@@ -761,7 +768,7 @@ class RqCascadeDecodeGraph:
             getattr(flashinfer, "__version__", None) != "0.6.6"
             or torch.cuda.get_device_capability() != (12, 0)
             or torch.cuda.is_current_stream_capturing()
-            or shape[2:] != (128, 64)
+            or shape[2] != 128 or not _rq_cascade_page_supported(shape[3])
             or self.tail_indices.numel() < self.rows
         ):
             return
@@ -815,7 +822,7 @@ class RqCascadeDecodeGraph:
         self.tail_last_page_len.copy_(last, non_blocking=True)
         self.merge_mask.copy_(mask, non_blocking=True)
 
-    def _build_layout(self, indptr, indices):
+    def _build_layout(self, indptr, indices, page_size=64):
         offsets = indptr.tolist()
         if len(offsets) != self.rows + 1 or offsets[0] != 0 or offsets[-1] > indices.numel():
             raise ValueError("Inconsistent Cascade decode page metadata")
@@ -832,7 +839,8 @@ class RqCascadeDecodeGraph:
                 if any(page_ids[offsets[row] + count] != page for row in range(begin + 1, end)):
                     break
                 count += 1
-            if count < self.min_prefix_pages:
+            # Preserve the original 256-token sharing threshold.
+            if count * page_size < self.min_prefix_pages * 64:
                 count = 0
 
             # Keep a valid nonempty graph segment even when this group does not
@@ -850,7 +858,7 @@ class RqCascadeDecodeGraph:
         return prefix_offsets, tail_offsets, prefix_pages, tail_pages, merge_mask
 
     def plan(self, indptr, indices, last_page_len, heads, kv_heads, dim, page_size):
-        layout = self._build_layout(indptr, indices)
+        layout = self._build_layout(indptr, indices, page_size)
         prefix_offsets, tail_offsets, prefix_pages, tail_pages, merge_mask = layout
 
         def host(values):
@@ -940,7 +948,8 @@ class PyFlashinferDecodeAttnOp(object):
                 and self.kv_cache_dtype == KvCacheDataType.BASE
                 and get_scalar_type(attn_inputs.dtype) == torch.bfloat16
                 and self.head_dim_qk == self.head_dim_vo == 128
-                and self.seq_size_per_block == 64 and attn_configs.need_rope_kv_cache
+                and _rq_cascade_page_supported(self.seq_size_per_block)
+                and attn_configs.need_rope_kv_cache
                 and torch.cuda.get_device_capability() == (12, 0)):
             rows = attn_inputs.input_lengths.size(0)
             if 20 <= rows <= 512 and attn_inputs.kv_cache_kernel_block_id_host is not None:

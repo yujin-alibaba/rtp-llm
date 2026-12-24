@@ -148,21 +148,53 @@ class TestSm120Views(unittest.TestCase):
 
         self._check_cascade(flashinfer.__version__ == "0.6.6")
 
-    def _check_cascade(self, expect_single_cta):
+
+    def test_small_page_route(self):
+        for enabled in ("0", "1"):
+            with patch.dict("os.environ", RQ_SM120_SMALL_PAGE_CASCADE=enabled):
+                for size in (8, 16, 32, 48, 64, 128):
+                    self.assertEqual(
+                        mha._rq_cascade_page_supported(size),
+                        size == 64 or (size in (16, 32) and enabled == "1"),
+                    )
+
+    @unittest.skipUnless(
+        torch.cuda.is_available() and torch.cuda.get_device_capability() == (12, 0),
+        "SM120",
+    )
+    @patch.dict(
+        "os.environ",
+        RQ_SM120_SPLIT_PREFIX="1",
+        RQ_SM120_PREFIX_GROUP="50",
+        RQ_CASCADE_SM120_JIT="1",
+        RQ_CASCADE_ASYNC_METADATA="1",
+        RQ_SM120_SMALL_PAGE_CASCADE="1",
+    )
+    def test_small_page_replay(self):
+        import flashinfer
+
+        for size in (16, 32):
+            for flag in ("0", "1"):
+                with patch.dict("os.environ", RQ_SM120_TAIL_SINGLE_CTA=flag):
+                    self._check_cascade(
+                        flag == "1" and flashinfer.__version__ == "0.6.6", size
+                    )
+
+    def _check_cascade(self, expect_single_cta, page_size=64):
         from flashinfer import BatchDecodeWithPagedKVCacheWrapper
 
         torch.manual_seed(200)
         ws = torch.empty(128 * 1024**2, dtype=torch.uint8, device="cuda")
 
         def run(m):
-            cas = mha.RqCascadeDecodeGraph(ws, m, 16)
+            cas = mha.RqCascadeDecodeGraph(ws, m, 24)
             plain = BatchDecodeWithPagedKVCacheWrapper(ws, "HND")
             q = torch.randn(m, 16, 128, dtype=torch.bfloat16, device="cuda")
-            kv = torch.randn((m * 14, 2, 8, 64, 128), dtype=q.dtype, device=q.device)
+            kv = torch.randn((m * 22, 2, 8, page_size, 128), dtype=q.dtype, device=q.device)
             stream = torch.cuda.Stream()
             stream.wait_stream(torch.cuda.current_stream())
             with torch.cuda.stream(stream):
-                for j, n in enumerate((0, 11, 4, 8, 11, 11, 0)):
+                for j, n in enumerate((0, 19, 4, 16, 19, 19, 0)):
                     pages = n + 1
                     ptr = torch.arange(m + 1, dtype=torch.int32) * pages
                     ids = torch.arange(m * pages, dtype=torch.int32).reshape(m, pages)
@@ -170,10 +202,10 @@ class TestSm120Views(unittest.TestCase):
                         ids[k : k + 100, :n] = ids[k, :n].clone()
                     if j == 3:
                         ids[-20:, 0] += 7
-                    ids = (ids.flatten() + j * 17) % (14 * m)
-                    lens = torch.full((m,), 1 + j * 8, dtype=torch.int32)
+                    ids = (ids.flatten() + j * 17) % (22 * m)
+                    lens = torch.full((m,), 1 + (j * 8) % page_size, dtype=torch.int32)
                     if j == 4:
-                        lens = torch.arange(m, dtype=torch.int32) % 64 + 1
+                        lens = torch.arange(m, dtype=torch.int32) % page_size + 1
                     if j == 5:
                         # Different tail lengths per row, same graph and KV pool.
                         # Remove a full page from alternating rows.
@@ -193,12 +225,15 @@ class TestSm120Views(unittest.TestCase):
                         16,
                         8,
                         128,
-                        64,
+                        page_size,
                         q_data_type=q.dtype,
                         kv_data_type=q.dtype,
                     )
                     ref = plain.run(q, kv)
-                    cas.plan(ptr, ids, lens, 16, 8, 128, 64)
+                    cas.plan(ptr, ids, lens, 16, 8, 128, page_size)
+                    self.assertEqual(
+                        cas.prefix_offsets[1], (n - int(j == 5)) if n * page_size >= 256 else 1
+                    )
                     self.assertEqual(cas.single_cta_active, expect_single_cta)
                     for _ in range(3):
                         eager = cas.run(q, kv)

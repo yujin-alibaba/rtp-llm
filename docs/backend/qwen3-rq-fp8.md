@@ -211,3 +211,24 @@ training support to the underlying FlashInfer serving wrappers.
 
 Run `python -m unittest discover -s rtp_llm/models_py/modules/hybrid/test -p rq_cascade_projection_test.py`
 in the isolated SM120 environment with `RQ_CASCADE_SM120_JIT=1`.
+
+### SM120 small-page Cascade experiment (2026-12-24 · 杨浩)
+
+The engine already supports changing physical KV page size. Cascade used
+to select only 64-token kernel pages. In an isolated SM120 process with
+the [mixed control](rq-sm120-7702f1c7.env), set both
+`RQ_SM120_SMALL_PAGE_CASCADE=1` and `SEQ_SIZE_PER_BLOCK=32` (or 16).
+Keep the kernel page size aligned with the physical page size, XQA off,
+and use a fresh KV cache and fresh CUDA graphs. For the measured arms
+set `RQ_SM120_TAIL_SINGLE_CTA=1`, `RQ_SM120_FP8_O_PRODUCER=1` and
+`RQ_SM120_MERGE_FP8_O=0`. The new switch defaults off. It never rewrites
+the engine page size and never aliases private pages.
+
+Only complete runs of identical physical page IDs qualify, with the
+original 256-token minimum and a private final page. The gain depends on
+the history remainder. Smaller pages increase page-table overhead.
+Changing the prefix boundary changes attention reduction order, and
+even complete 600-item responses may differ in both content and order.
+Do not promote this path without a paired ranking and recall review.
+For rollback restore the 64-token engine settings, unset the small-page
+switch and restart. Compare 64, 32 and 16 on aligned and ragged requests.
