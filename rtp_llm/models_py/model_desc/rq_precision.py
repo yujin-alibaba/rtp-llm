@@ -161,6 +161,10 @@ def phase_plans(model):
     if fuse and "fp8" not in (pre[3], dec[3]):
         raise ValueError("Fused SwiGLU needs an FP8 down projection")
     cast_o = os.getenv("RQ_SM120_FP8_O_PRODUCER") == "1"
+    merge_o = (
+        os.getenv("RQ_SM120_MERGE_FP8_O") == "1"
+        and math.frexp(scale)[0] == 0.5
+    )
     fuse_rms = os.getenv("RQ_SM120_FUSE_RMS") == "1"
     if fuse_rms and "fp8" not in (pre[0], pre[2], dec[0], dec[2]):
         raise ValueError("RMS fusion needs an FP8 QKV or GateUp projection")
@@ -205,6 +209,8 @@ def phase_plans(model):
                         plain_fp8=cast_o and attr == "o_proj",
                     )
                 setattr(owner, attr, cache[key])
+                if merge_o and attr == "o_proj" and mode == "fp8":
+                    owner.rq_merge_o = True
             result.append(layer)
         return nn.ModuleList(result)
 

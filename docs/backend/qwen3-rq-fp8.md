@@ -185,3 +185,29 @@ Compare each flag alone and both together against the control at the
 same offered rate. Check quantized values, complete output and order,
 pending time before Prefill, batch mix and client P99. Hot-weight GEMM
 timings alone cannot establish a capacity gain.
+
+### SM120 Cascade merge into FP8 O input (2026-12-24 · 杨浩)
+
+Start with the [mixed FP8 control](rq-sm120-7702f1c7.env) and set
+`RQ_SM120_TAIL_SINGLE_CTA=1` and `RQ_SM120_FP8_O_PRODUCER=1` in both arms.
+Set `RQ_SM120_MERGE_FP8_O=1` only in the experimental arm. Its default
+is off. To revert, unset this last flag and restart the process to recapture
+graphs. This is a Python/Triton change. Rebuild the wheel before delivery.
+
+In the single-rank, ungated SM120 FlashInfer Cascade Decode path, a CTA
+combines eight heads of one row using their own base-2 LSEs and the live
+row mask. The output rounds through BF16 in registers and goes directly
+to E4M3. This removes one intermediate BF16 store and load and avoids
+writing the unused combined LSE. QK, PV, the scaled GEMM, Beam selection
+and CSR constraints stay unchanged. Requires an FP8 O projection with a
+power-of-two static scale, head dimension 128 and a multiple of eight heads.
+The separate O producer still controls non-Cascade execution where applicable.
+
+Check for `_merge_cast` between the prefix reduction and the O GEMM.
+Revalidate bitwise agreement after changing the upstream fast-math flags.
+The operator includes a BF16 straight-through backward like PackedLinear.
+It treats packed weight copies and scales as constants. This does not add
+training support to the underlying FlashInfer serving wrappers.
+
+Run `python -m unittest discover -s rtp_llm/models_py/modules/hybrid/test -p rq_cascade_projection_test.py`
+in the isolated SM120 environment with `RQ_CASCADE_SM120_JIT=1`.

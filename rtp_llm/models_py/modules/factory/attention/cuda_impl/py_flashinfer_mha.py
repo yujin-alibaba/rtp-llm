@@ -899,9 +899,15 @@ class RqCascadeDecodeGraph:
             self.logged_shared_prefix = True
             logging.info("RQ_CASCADE_GRAPH_ACTIVE bucket=%d shared_rows=%d", self.rows, sum(merge_mask))
 
-    def run(self, q, kv_cache):
+    def run(self, q, kv_cache, projection=None):
         output, lse = self.tail.run(q, kv_cache, return_lse=True)
         prefix, prefix_lse = self.prefix.run(q, kv_cache, return_lse=True)
+        if projection is not None:
+            from rtp_llm.models_py.model_desc.rq_fp8_ops import cascade_projection
+
+            return cascade_projection(
+                output, lse, prefix, prefix_lse, self.merge_mask, projection
+            )
         self.merge_state_in_place(output, lse, prefix, prefix_lse, self.merge_mask)
         return output
 
@@ -1053,7 +1059,8 @@ class PyFlashinferDecodeAttnOp(object):
         return True
 
     def forward(
-        self, q: torch.Tensor, kv_cache: Optional[LayerKVCache], params: ParamsBase
+        self, q: torch.Tensor, kv_cache: Optional[LayerKVCache], params: ParamsBase,
+        projection=None,
     ) -> torch.Tensor:
         assert kv_cache is not None, "kv_cache is required"
         q = q.reshape(q.shape[0], self.local_head_num, self.head_dim_qk)
@@ -1066,7 +1073,7 @@ class PyFlashinferDecodeAttnOp(object):
                 self.head_dim_qk,
             )
         if self.cascade_graph is not None:
-            return self.cascade_graph.run(q, paged_kv_cache)
+            return self.cascade_graph.run(q, paged_kv_cache, projection)
         return self.decode_wrapper.run(q, paged_kv_cache)
 
 
@@ -1137,11 +1144,20 @@ class PyFlashinferDecodeImpl(FMHAImplBase):
     ) -> bool:
         return not attn_configs.use_mla
 
+    def supports_rq_merge_o(self, width):
+        op = self.fmha_impl
+        return (
+            isinstance(op, PyFlashinferDecodeAttnOp)
+            and op.cascade_graph is not None and op.local_head_num % 8 == 0
+            and op.local_head_num * op.head_dim_vo == width
+        )
+
     def forward(
         self,
         qkv: torch.Tensor,
         kv_cache: Optional[LayerKVCache],
         layer_idx: int = 0,
+        projection=None,
     ) -> torch.Tensor:
         # Apply RoPE and KV Cache processing
         if self.separate_kv:
@@ -1156,6 +1172,8 @@ class PyFlashinferDecodeImpl(FMHAImplBase):
         )
 
         # Execute FMHA forward
+        if projection is not None:
+            return self.fmha_impl.forward(qkv, kv_cache, self.fmha_params, projection)
         return self.fmha_impl.forward(qkv, kv_cache, self.fmha_params)
 
 

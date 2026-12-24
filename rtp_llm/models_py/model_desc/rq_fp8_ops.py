@@ -185,3 +185,98 @@ def project(x, w, ws, gamma, scale, kind, eps, mode):
     ):
         return _Projection.apply(x, w, ws, gamma, scale, kind, eps, mode)
     return _forward(x, w, ws, gamma, scale, kind, eps, mode)[0]
+
+
+@triton.jit
+def _merge_cast(V, L, P, R, MASK, S, Q, H: tl.constexpr, D: tl.constexpr,
+                BH: tl.constexpr):
+    # A CTA owns BH complete heads of one beam. The merge mask is per row,
+    # including padding and groups without a common prefix.
+    pid = tl.program_id(0)
+    row = pid // (H // BH)
+    head = pid * BH + tl.arange(0, BH)
+    offset = head[:, None] * D + tl.arange(0, D)[None, :]
+    v = tl.load(V + offset).to(tl.float32)
+    if tl.load(MASK + row):
+        l = tl.load(L + head)
+        r = tl.load(R + head)
+        top = tl.maximum(l, r)
+        a = tl.exp2(l - top)
+        b = tl.exp2(r - top)
+        z = a + b
+        # Match the SM120 FlashInfer fast-math reciprocal before BF16 rounding.
+        inv = tl.inline_asm_elementwise(
+            "rcp.approx.ftz.f32 $0, $1;", constraints="=f,f", args=[z],
+            dtype=tl.float32, is_pure=True, pack=1,
+        )
+        av = a * inv
+        bv = b * inv
+        p = tl.load(P + offset).to(tl.float32)
+        v = tl.fma(av[:, None], v, bv[:, None] * p)
+    # Keep the original rounding boundary in registers.
+    x = v.to(tl.bfloat16).to(tl.float32) / tl.load(S)
+    tl.store(Q + offset, tl.maximum(-448.0, tl.minimum(448.0, x)))
+
+
+def _merge_quantize(v, l, p, r, mask, sx, block_heads=8):
+    m, h, d = v.shape
+    q = v.new_empty((m, h * d), dtype=torch.float8_e4m3fn)
+    if m:
+        _merge_cast[(m * (h // block_heads),)](
+            v, l, p, r, mask, sx, q, h, d, block_heads, num_warps=4,
+        )
+    return q
+
+
+class _CascadeProjection(torch.autograd.Function):
+    """Two log2-normalized states, then O. Same BF16 STE as PackedLinear."""
+
+    @staticmethod
+    def forward(ctx, v, l, p, r, mask, w, qw, sw, sx):
+        ctx.save_for_backward(v, l, p, r, mask, w)
+        if not v.shape[0]:
+            return v.new_empty((0, w.shape[0]))
+        q = _merge_quantize(v, l, p, r, mask, sx)
+        return torch._scaled_mm(
+            q, qw, scale_a=sx, scale_b=sw, out_dtype=v.dtype, use_fast_accum=True
+        )
+
+    @staticmethod
+    def backward(ctx, dy):
+        v, l, p, r, mask, w = ctx.saved_tensors
+        # Reconstruct the BF16 projection input only for backward. Masked
+        # prefix slots may be uninitialized. Never use them in arithmetic.
+        active = mask[:, None]
+        delta = torch.where(active, r - l, 0.0)
+        b = torch.where(active, torch.sigmoid(delta * 0.6931471805599453), 0.0)
+        a = 1.0 - b
+        t = v.float()
+        u = torch.where(active[..., None], p.float(), 0.0)
+        x = (a[..., None] * t + b[..., None] * u).to(v.dtype)
+        dw = dy.T @ x.flatten(1)
+        g = (dy @ w).reshape_as(v).float()
+        # LSE is in bits. Each row/head has independent normalization.
+        dl = (g * (t - u)).sum(-1) * a * b * 0.6931471805599453
+        dv = (g * a[..., None]).to(v.dtype)
+        dp = (g * b[..., None]).to(p.dtype)
+        return dv, dl, dp, -dl, None, dw, None, None, None
+
+
+def cascade_projection(v, l, p, r, mask, proj):
+    """SM120 RQ only. Packed weights and calibration scales are frozen."""
+    m, h, d = v.shape
+    w = proj.source
+    if (
+        d != 128 or h % 8 or h * d != w.size(1)
+        or p.shape != v.shape or l.shape != (m, h) or r.shape != l.shape
+        or mask.shape != (m,) or mask.dtype != torch.bool
+        or v.dtype != torch.bfloat16 or p.dtype != v.dtype
+        or l.dtype != torch.float32 or r.dtype != l.dtype
+        or any(t.device != w.device for t in (v, l, p, r, mask))
+        or proj.mode != "fp8" or proj.norm is not None or proj.fuse_silu
+    ):
+        raise ValueError("Unsupported Cascade FP8 O projection layout")
+    return _CascadeProjection.apply(
+        v.contiguous(), l.contiguous(), p.contiguous(), r.contiguous(),
+        mask.contiguous(), w, proj.qw, proj.sw, proj.sx,
+    )
