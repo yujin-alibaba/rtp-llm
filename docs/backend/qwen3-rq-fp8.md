@@ -169,3 +169,19 @@ of all three buffers are checked before use. Other versions use the normal
 planner. Verify `RQ_SINGLE_CTA_TAIL bucket=...` for each captured size.
 Retest the native planner contract on any library change. Check page
 changes, mixed lengths, rank stability and sustained queueing before rollout.
+
+### SM120 FP8 O projection (2026-12-24 · 杨浩)
+
+With the [same control](rq-sm120-7702f1c7.env), set
+`RQ_SM120_FP8_O_PRODUCER=1` before engine startup to test a different
+activation conversion for FP8 attention output projections. This flag is
+independent of the tail schedule and defaults to off. It reuses the plain
+Triton producer with 1024 elements per block and four warps. It keeps
+the existing packed weights, scaled GEMM and BF16 gradient surrogate.
+Only static power-of-two activation scales qualify. BF16, NVFP4 and
+other scales keep their current paths. Unset and restart to roll back.
+
+Compare each flag alone and both together against the control at the
+same offered rate. Check quantized values, complete output and order,
+pending time before Prefill, batch mix and client P99. Hot-weight GEMM
+timings alone cannot establish a capacity gain.

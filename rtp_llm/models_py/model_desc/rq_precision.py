@@ -33,7 +33,7 @@ def _pack4(x, scale):
 class PackedLinear(nn.Module):
     """Prepack once. Only the activation is quantized inside the decode graph."""
 
-    def __init__(self, linear, mode, scale, fuse_silu=False, norm=None):
+    def __init__(self, linear, mode, scale, fuse_silu=False, norm=None, plain_fp8=False):
         super().__init__()
         w = linear.weight
         if (
@@ -51,6 +51,12 @@ class PackedLinear(nn.Module):
         self.mode = mode
         self.fuse_silu = fuse_silu
         self.norm = norm
+        # Match the reciprocal multiply in the CUDA producer. A power-of-two
+        # scale also has an exact reciprocal for the supported scale range.
+        self.plain_fp8 = (
+            plain_fp8 and mode == "fp8" and norm is None and not fuse_silu
+            and math.frexp(scale)[0] == 0.5
+        )
         if norm is not None and (
             mode != "fp8" or fuse_silu or w.size(1) > 8192
             or norm.weight.shape != (w.size(1),)
@@ -101,7 +107,7 @@ class PackedLinear(nn.Module):
         flat = x.reshape(-1, x.size(-1)).contiguous()
         if grad:
             flat = flat.detach()
-        if self.fuse_silu or self.norm is not None:
+        if self.fuse_silu or self.norm is not None or self.plain_fp8:
             from rtp_llm.models_py.model_desc.rq_fp8_ops import _produce
 
             m = flat.size(0)
@@ -116,7 +122,8 @@ class PackedLinear(nn.Module):
                 )
             else:
                 _produce[(m * ((k + 1023) // 1024),)](
-                    flat, None, q, s, k, "silu", 0.0, "static", 1024, num_warps=4
+                    flat, None, q, s, k, "plain" if self.plain_fp8 else "silu",
+                    0.0, "static", 1024, num_warps=4,
                 )
         elif self.mode == "fp8":
             q, s = scaled_fp8_per_tensor_quant(flat, self.sx)
@@ -153,6 +160,7 @@ def phase_plans(model):
     fuse = os.getenv("RQ_SM120_FUSE_DOWN") == "1"
     if fuse and "fp8" not in (pre[3], dec[3]):
         raise ValueError("Fused SwiGLU needs an FP8 down projection")
+    cast_o = os.getenv("RQ_SM120_FP8_O_PRODUCER") == "1"
     fuse_rms = os.getenv("RQ_SM120_FUSE_RMS") == "1"
     if fuse_rms and "fp8" not in (pre[0], pre[2], dec[0], dec[2]):
         raise ValueError("RMS fusion needs an FP8 QKV or GateUp projection")
@@ -193,7 +201,8 @@ def phase_plans(model):
                 key = (i, attr, mode)
                 if key not in cache:
                     cache[key] = PackedLinear(
-                        getattr(owner, attr), mode, scale, fused, norm
+                        getattr(owner, attr), mode, scale, fused, norm,
+                        plain_fp8=cast_o and attr == "o_proj",
                     )
                 setattr(owner, attr, cache[key])
             result.append(layer)

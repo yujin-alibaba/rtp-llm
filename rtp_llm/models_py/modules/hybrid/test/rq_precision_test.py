@@ -49,6 +49,35 @@ class TestPrecision(unittest.TestCase):
                     torch.testing.assert_close(y, op(x.contiguous()), atol=0, rtol=0)
                     self.assertFalse(torch.count_nonzero(op(torch.zeros_like(x))))
 
+    def test_fp8_o_producer(self):
+        from rtp_llm.models_py.model_desc.rq_precision import (
+            CudaF16Linear,
+            PackedLinear,
+        )
+
+        torch.manual_seed(91)
+        for k, n in ((128, 128), (1152, 256), (2048, 1024)):
+            w = torch.randn((k, n), dtype=torch.bfloat16, device="cuda") / 32
+            w.requires_grad_()
+            proj = CudaF16Linear(w)
+            plain = PackedLinear(proj, "fp8", 0.0625)
+            fast = PackedLinear(proj, "fp8", 0.0625, plain_fp8=True)
+            self.assertTrue(fast.plain_fp8)
+            self.assertFalse(plain.plain_fp8)
+            self.assertFalse(PackedLinear(proj, "fp8", 0.07, plain_fp8=True).plain_fp8)
+            for m in (0, 1, 17, 100, 200, 736):
+                x = torch.randn((m, 2*k), device=w.device, dtype=w.dtype)[:, ::2]
+                x[::5] *= 64  # exercise saturation
+                x.requires_grad_()
+                y = fast(x)
+                with torch.no_grad():
+                    torch.testing.assert_close(y, plain(x), rtol=0, atol=0)
+                    torch.testing.assert_close(y, fast(x.contiguous()), rtol=0, atol=0)
+                dy = torch.randn_like(y)
+                ref = torch.autograd.grad(x @ w, (x, w), dy)
+                for got, want in zip(torch.autograd.grad(y, (x, w), dy), ref):
+                    torch.testing.assert_close(got, want)
+
     def test_plan_sharing_and_fallback(self):
         from rtp_llm.models_py.model_desc.rq_precision import (
             CudaF16Linear,
