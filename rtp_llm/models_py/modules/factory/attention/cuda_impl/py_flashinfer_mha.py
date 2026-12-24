@@ -637,6 +637,174 @@ def determine_use_tensor_core_from_configs(attn_configs: AttentionConfigs) -> bo
     return attn_configs.head_num // attn_configs.kv_head_num >= 4
 
 
+@lru_cache(maxsize=1)
+def _rq_cascade_merge():
+    from flashinfer import cascade
+
+    if os.getenv("RQ_CASCADE_SM120_JIT") != "1":
+        return cascade.merge_state_in_place
+
+    # Some bundled FlashInfer AOT modules have no SM120 image. Keep the
+    # separately compiled upstream module private to this opt-in graph.
+    spec = cascade.gen_cascade_module()
+    spec.name = "sid_cascade_sm120"
+    module = spec.load(spec.get_library_path()) if spec.get_library_path().is_file() else spec.build_and_load()
+    logging.info("RQ Cascade loaded FlashInfer SM120 merge")
+    return module.merge_state_in_place
+
+
+class RqCascadeDecodeGraph:
+    """Run shared-prefix FA2 and Paged Decode tail in a fixed Decode Graph bucket."""
+
+    # RQ's 100/200-beam Decode steps end on a group boundary before
+    # graph bucket padding. Keeping the group size fixed preserves the
+    # FA2 query layout and plan reuse across graph replays.
+    group_size = 20
+    min_prefix_pages = 4
+
+    def __init__(self, workspace, rows, max_pages):
+        self.merge_state_in_place = _rq_cascade_merge()
+        self.rows = rows
+        self.groups = (rows + self.group_size - 1) // self.group_size
+        self.q_offsets = torch.tensor(
+            [*range(0, rows, self.group_size), rows], dtype=torch.int32
+        )
+        self.merge_mask = torch.empty(rows, dtype=torch.bool, device=workspace.device)
+        self.logged_shared_prefix = False
+        self.async_metadata = os.environ.get("RQ_CASCADE_ASYNC_METADATA") == "1"
+
+        def buffer(size):
+            return torch.empty(size, dtype=torch.int32, device=workspace.device)
+
+        self.prefix_indices = buffer(self.groups * max_pages)
+        self.tail_indices = buffer(rows * max_pages)
+        self.tail_last_page_len = buffer(rows)
+        self.prefix_offsets = None
+        self.tail_offsets = None
+        self.prefix = BatchPrefillWithPagedKVCacheWrapper(
+            workspace,
+            "HND",
+            use_cuda_graph=True,
+            qo_indptr_buf=buffer(self.groups + 1),
+            paged_kv_indptr_buf=buffer(self.groups + 1),
+            paged_kv_indices_buf=self.prefix_indices,
+            paged_kv_last_page_len_buf=buffer(self.groups),
+            backend="fa2",
+        )
+        self.tail = BatchDecodeWithPagedKVCacheWrapper(
+            workspace,
+            "HND",
+            use_cuda_graph=True,
+            paged_kv_indptr_buffer=buffer(rows + 1),
+            paged_kv_indices_buffer=self.tail_indices,
+            paged_kv_last_page_len_buffer=self.tail_last_page_len,
+        )
+
+    def _upload_cached_layout(self, prefix_pages, tail_pages, merge_mask, last_page_len):
+        # CPU staging is pinned and allocated by Torch's host allocator so each
+        # nonblocking copy records the source lifetime on the current stream.
+        prefix_count = len(prefix_pages)
+        tail_count = len(tail_pages)
+        total_ids = prefix_count + tail_count + self.rows
+        host = torch.empty(total_ids + (self.rows + 3) // 4, dtype=torch.int32, pin_memory=True)
+        prefix = host[:prefix_count]
+        tail = host[prefix_count : prefix_count + tail_count]
+        last = host[prefix_count + tail_count : total_ids]
+        mask = host[total_ids:].view(torch.bool)[:self.rows]
+        prefix.copy_(torch.tensor(prefix_pages, dtype=torch.int32))
+        tail.copy_(torch.tensor(tail_pages, dtype=torch.int32))
+        last.copy_(last_page_len)
+        mask.copy_(torch.tensor(merge_mask, dtype=torch.bool))
+        self.prefix_indices[:prefix_count].copy_(prefix, non_blocking=True)
+        self.tail_indices[:tail_count].copy_(tail, non_blocking=True)
+        self.tail_last_page_len.copy_(last, non_blocking=True)
+        self.merge_mask.copy_(mask, non_blocking=True)
+
+    def _build_layout(self, indptr, indices):
+        offsets = indptr.tolist()
+        if len(offsets) != self.rows + 1 or offsets[0] != 0 or offsets[-1] > indices.numel():
+            raise ValueError("Inconsistent Cascade decode page metadata")
+        page_ids = indices[: offsets[-1]].tolist()
+        prefix_offsets, tail_offsets = [0], [0]
+        prefix_pages, tail_pages, merge_mask = [], [], []
+        for begin in range(0, self.rows, self.group_size):
+            end = min(begin + self.group_size, self.rows)
+            first = offsets[begin]
+            shared = min(offsets[row + 1] - offsets[row] - 1 for row in range(begin, end))
+            count = 0
+            while count < shared:
+                page = page_ids[first + count]
+                if any(page_ids[offsets[row] + count] != page for row in range(begin + 1, end)):
+                    break
+                count += 1
+            if count < self.min_prefix_pages:
+                count = 0
+
+            # Keep a valid nonempty graph segment even when this group does not
+            # share pages. The per-row merge mask then selects the full tail.
+            if count:
+                prefix_pages.extend(page_ids[first : first + count])
+            else:
+                prefix_pages.append(page_ids[first] if first < offsets[begin + 1] else 0)
+            prefix_offsets.append(len(prefix_pages))
+            merge_mask.extend([count != 0] * (end - begin))
+            for row in range(begin, end):
+                tail_pages.extend(page_ids[offsets[row] + count : offsets[row + 1]])
+                tail_offsets.append(len(tail_pages))
+
+        return prefix_offsets, tail_offsets, prefix_pages, tail_pages, merge_mask
+
+    def plan(self, indptr, indices, last_page_len, heads, kv_heads, dim, page_size):
+        layout = self._build_layout(indptr, indices)
+        prefix_offsets, tail_offsets, prefix_pages, tail_pages, merge_mask = layout
+
+        def host(values):
+            return torch.as_tensor(values, dtype=torch.int32)
+
+        shape = (heads, kv_heads, dim, page_size)
+        dtype = {"q_data_type": torch.bfloat16, "kv_data_type": torch.bfloat16}
+        # Replays with unchanged topology only update the contents of the
+        # captured buffers. Enqueue on the same stream as the graph replay.
+        if (self.async_metadata and self.prefix_offsets == prefix_offsets
+                and self.tail_offsets == tail_offsets and last_page_len.device.type == "cpu"
+                and not torch.cuda.is_current_stream_capturing()):
+            self._upload_cached_layout(prefix_pages, tail_pages, merge_mask, last_page_len)
+            return
+
+        self.merge_mask.copy_(torch.as_tensor(merge_mask, dtype=torch.bool))
+        # A repeated page topology keeps the graph plan valid even when the
+        # scheduler assigns new physical page IDs. Prefix pages are always full.
+        prefix_ids = host(prefix_pages)
+        if self.prefix_offsets == prefix_offsets:
+            self.prefix_indices[: len(prefix_pages)].copy_(prefix_ids)
+        else:
+            self.prefix.plan(
+                self.q_offsets, host(prefix_offsets), prefix_ids,
+                host([page_size] * self.groups), *shape, disable_split_kv=True, **dtype,
+            )
+            self.prefix_offsets = prefix_offsets
+
+        tail_ids = host(tail_pages)
+        if self.tail_offsets == tail_offsets:
+            self.tail_indices[: len(tail_pages)].copy_(tail_ids)
+            self.tail_last_page_len.copy_(last_page_len)
+        else:
+            self.tail.plan(
+                host(tail_offsets), tail_ids, last_page_len,
+                *shape, disable_split_kv=True, **dtype,
+            )
+            self.tail_offsets = tail_offsets
+        if any(merge_mask) and not self.logged_shared_prefix and (any(prefix_pages) or any(tail_pages)):
+            self.logged_shared_prefix = True
+            logging.info("RQ_CASCADE_GRAPH_ACTIVE bucket=%d shared_rows=%d", self.rows, sum(merge_mask))
+
+    def run(self, q, kv_cache):
+        output, lse = self.tail.run(q, kv_cache, return_lse=True)
+        prefix, prefix_lse = self.prefix.run(q, kv_cache, return_lse=True)
+        self.merge_state_in_place(output, lse, prefix, prefix_lse, self.merge_mask)
+        return output
+
+
 class PyFlashinferDecodeAttnOp(object):
     def __init__(
         self,
@@ -658,6 +826,20 @@ class PyFlashinferDecodeAttnOp(object):
         )
         self.kv_cache_dtype = attn_configs.kv_cache_dtype
         self.enable_cuda_graph = attn_inputs.is_cuda_graph
+        self.cascade_graph = None
+        if (os.getenv("RQ_ENABLE_CASCADE_GRAPH") == "1"
+                and os.getenv("RQ_SM120_FLASHINFER_DECODE_KV") == "1"
+                and self.enable_cuda_graph and not self.use_tensor_core
+                and self.kv_cache_dtype == KvCacheDataType.BASE
+                and get_scalar_type(attn_inputs.dtype) == torch.bfloat16
+                and self.head_dim_qk == self.head_dim_vo == 128
+                and self.seq_size_per_block == 64 and attn_configs.need_rope_kv_cache
+                and torch.cuda.get_device_capability() == (12, 0)):
+            rows = attn_inputs.input_lengths.size(0)
+            if 20 <= rows <= 512 and attn_inputs.kv_cache_kernel_block_id_host is not None:
+                self.cascade_graph = RqCascadeDecodeGraph(
+                    self.g_workspace_buffer, rows, attn_inputs.kv_cache_kernel_block_id_host.size(1)
+                )
         self.fmha_params = rtp_llm_ops.FlashInferMlaAttnParams()
 
     def __del__(self):
@@ -696,6 +878,10 @@ class PyFlashinferDecodeAttnOp(object):
             self.seq_size_per_block,
             forbid_realloc=forbid_realloc,
         )
+
+        if self.cascade_graph is not None:
+            self._plan_cascade_graph()
+            return self.fmha_params
 
         if self.enable_cuda_graph and self.decode_wrapper._fixed_batch_size == 0:
             batch_size = attn_inputs.input_lengths.size(0)
@@ -748,6 +934,19 @@ class PyFlashinferDecodeAttnOp(object):
             self.seq_size_per_block,
             forbid_realloc=True,
         )
+        if self.cascade_graph is not None:
+            self._plan_cascade_graph()
+
+    def _plan_cascade_graph(self) -> None:
+        self.cascade_graph.plan(
+            self.fmha_params.decode_page_indptr_h,
+            self.fmha_params.page_indice_h,
+            self.fmha_params.paged_kv_last_page_len_h,
+            self.local_head_num,
+            self.local_kv_head_num,
+            self.head_dim_qk,
+            self.seq_size_per_block,
+        )
 
     def support(self, attn_inputs: PyAttentionInputs) -> bool:
         return True
@@ -765,6 +964,8 @@ class PyFlashinferDecodeAttnOp(object):
                 self.seq_size_per_block,
                 self.head_dim_qk,
             )
+        if self.cascade_graph is not None:
+            return self.cascade_graph.run(q, paged_kv_cache)
         return self.decode_wrapper.run(q, paged_kv_cache)
 
 

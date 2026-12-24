@@ -10,11 +10,55 @@ from base_attention_test import BaseAttentionTest, compare_tensors
 
 from rtp_llm.models_py.modules.factory.attention.cuda_impl.py_flashinfer_mha import (
     PyFlashinferDecodeAttnOp,
+    RqCascadeDecodeGraph,
     _Sm120XQAOp,
 )
 from rtp_llm.ops.compute_ops import PyAttentionInputs, fill_mla_params, get_typemeta, rtp_llm_ops
 
 logging.basicConfig(level=logging.INFO, format="%(message)s")
+
+
+class TestRqCascadeLayout(unittest.TestCase):
+    """Check page ownership without allocating a GPU workspace."""
+
+    @staticmethod
+    def layout(rows):
+        graph = RqCascadeDecodeGraph.__new__(RqCascadeDecodeGraph)
+        graph.rows = len(rows)
+        offsets, pages = [0], []
+        for row in rows:
+            pages.extend(row)
+            offsets.append(len(pages))
+        return graph._build_layout(torch.tensor(offsets), torch.tensor(pages))
+
+    def test_mixed_groups_and_noncontiguous_pages(self):
+        prefix = [5, 2, 100, 0]
+        rows = [prefix + [20 + i] for i in range(20)]
+        rows += [[1, 2, 4, i + 30, i + 50] for i in range(20)]
+        rows += [[7, 9, 12, 4, 6], [7, 9, 12, 4, 18, 19]]
+        po, to, pp, tp, mask = self.layout(rows)
+        self.assertEqual(mask, [True] * 20 + [False] * 20 + [True] * 2)
+        self.assertEqual(po, [0, 4, 5, 9])
+        for i, expected in enumerate(rows):
+            g = i // 20
+            shared = pp[po[g] : po[g + 1]] if mask[i] else []
+            tail = tp[to[i] : to[i + 1]]
+            self.assertTrue(tail)
+            self.assertEqual(shared + tail, expected)
+
+    def test_last_page_remains_private_and_padding_is_masked(self):
+        # Even equal final page IDs do not guarantee a full shared page.
+        rows = [[1, 2, 3, 4]] * 20 + [[5, 6, 7, 8, 9]] * 20 + [[]]
+        _, _, _, tails, mask = self.layout(rows)
+        self.assertEqual(mask, [False] * 20 + [True] * 20 + [False])
+        self.assertEqual(tails, [1, 2, 3, 4] * 20 + [9] * 20)
+
+    def test_metadata_extent(self):
+        graph = RqCascadeDecodeGraph.__new__(RqCascadeDecodeGraph)
+        graph.rows = 2
+        for offsets in ([0, 1], [1, 1, 1], [0, 1, 3]):
+            with self.assertRaises(ValueError):
+                graph._build_layout(torch.tensor(offsets), torch.tensor([2, 3]))
 
 
 class TestPyFlashinferDecodeAttnOp(BaseAttentionTest):
