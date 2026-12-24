@@ -1,6 +1,7 @@
 """Bounded, opt-in, exact-layout graphs for single-stream Qwen3 RQ Prefill."""
 
 import logging
+import os
 import threading
 from collections import Counter
 from dataclasses import dataclass
@@ -54,7 +55,13 @@ def _layout(a, tokens):
 class PrefillGraphs:
     """Capture repeated layouts only within the first eligible calls. Never pad or evict graphs."""
 
-    def __init__(self, capacity=2, window=32, max_tokens=2048):
+    def __init__(self, capacity=None, window=32, max_tokens=2048):
+        if capacity is None:
+            # At least three sightings are needed per captured layout. Never
+            # extend the initial observation window or evict a live graph.
+            capacity = int(os.getenv("RQ_SM120_PREFILL_GRAPH_CAPACITY", "2"))
+            if not 1 <= capacity <= 10:
+                raise ValueError("RQ_SM120_PREFILL_GRAPH_CAPACITY must be in [1, 10]")
         self.capacity = capacity
         self.remaining = window
         self.max_tokens = max_tokens

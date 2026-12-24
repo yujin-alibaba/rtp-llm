@@ -232,3 +232,15 @@ even complete 600-item responses may differ in both content and order.
 Do not promote this path without a paired ranking and recall review.
 For rollback restore the 64-token engine settings, unset the small-page
 switch and restart. Compare 64, 32 and 16 on aligned and ragged requests.
+
+### Bounded RQ Prefill graph capacity (2026-12-24 · 杨浩)
+
+With `RQ_SM120_PREFILL_GRAPH=1`, optionally set
+`RQ_SM120_PREFILL_GRAPH_CAPACITY` before startup. The default remains
+2. The range is 1 to 10 since each exact ordered layout needs three
+observations in the original 32-call window. Increasing the cap may
+retain more graph memory and add startup work. It does not pad sequences,
+broaden the capture window, or change attention page boundaries.
+Keep the original KV page size to isolate this change. Check capture
+and replay logs as well as memory headroom. Unique or rarely repeated
+layouts may not benefit. Unset the variable and restart to revert.

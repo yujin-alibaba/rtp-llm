@@ -20,6 +20,23 @@ def inputs(lengths):
 
 
 class TestPipeline(unittest.TestCase):
+    def test_graph_capacity(self):
+        from rtp_llm.models_py.model_desc.rq_prefill_graph import PrefillGraphs
+
+        with patch.dict(os.environ):
+            os.environ.pop("RQ_SM120_PREFILL_GRAPH_CAPACITY", None)
+            self.assertEqual(PrefillGraphs().capacity, 2)
+            for val in ("1", "6", "10"):
+                os.environ["RQ_SM120_PREFILL_GRAPH_CAPACITY"] = val
+                cache = PrefillGraphs()
+                self.assertEqual(cache.capacity, int(val))
+                self.assertEqual(cache.remaining, 32)
+                self.assertEqual(PrefillGraphs(capacity=1).capacity, 1)
+            for val in ("0", "11", "-1", "auto"):
+                os.environ["RQ_SM120_PREFILL_GRAPH_CAPACITY"] = val
+                with self.assertRaises(ValueError):
+                    PrefillGraphs()
+
     def test_layout(self):
         from rtp_llm.models_py.model_desc.rq_prefill_graph import _layout
 
