@@ -128,6 +128,27 @@ class TestSm120Views(unittest.TestCase):
         RQ_CASCADE_ASYNC_METADATA="1",
     )
     def test_split_prefix_replay(self):
+        with patch.dict("os.environ", RQ_SM120_TAIL_SINGLE_CTA="0"):
+            self._check_cascade(False)
+
+    @unittest.skipUnless(
+        torch.cuda.is_available() and torch.cuda.get_device_capability() == (12, 0),
+        "SM120",
+    )
+    @patch.dict(
+        "os.environ",
+        RQ_SM120_SPLIT_PREFIX="1",
+        RQ_SM120_PREFIX_GROUP="50",
+        RQ_CASCADE_SM120_JIT="1",
+        RQ_CASCADE_ASYNC_METADATA="1",
+        RQ_SM120_TAIL_SINGLE_CTA="1",
+    )
+    def test_single_cta_tail_replay(self):
+        import flashinfer
+
+        self._check_cascade(flashinfer.__version__ == "0.6.6")
+
+    def _check_cascade(self, expect_single_cta):
         from flashinfer import BatchDecodeWithPagedKVCacheWrapper
 
         torch.manual_seed(200)
@@ -151,6 +172,20 @@ class TestSm120Views(unittest.TestCase):
                         ids[-20:, 0] += 7
                     ids = (ids.flatten() + j * 17) % (14 * m)
                     lens = torch.full((m,), 1 + j * 8, dtype=torch.int32)
+                    if j == 4:
+                        lens = torch.arange(m, dtype=torch.int32) % 64 + 1
+                    if j == 5:
+                        # Different tail lengths per row, same graph and KV pool.
+                        # Remove a full page from alternating rows.
+                        keep = torch.ones((m, pages), dtype=torch.bool)
+                        keep[::2, -2] = False
+                        ids = ids.reshape(m, pages)[keep]
+                        ptr[1:] = keep.sum(1).cumsum(0).int()
+                    if j == 6:
+                        # Empty padded query at the end of a bucket.
+                        ptr[-1] = ptr[-2]
+                        ids = ids[:-1]
+                        lens[-1] = 0
                     plain.plan(
                         ptr,
                         ids,
@@ -164,6 +199,7 @@ class TestSm120Views(unittest.TestCase):
                     )
                     ref = plain.run(q, kv)
                     cas.plan(ptr, ids, lens, 16, 8, 128, 64)
+                    self.assertEqual(cas.single_cta_active, expect_single_cta)
                     for _ in range(3):
                         eager = cas.run(q, kv)
                     if j == 0:

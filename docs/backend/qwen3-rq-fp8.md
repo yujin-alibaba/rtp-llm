@@ -145,3 +145,27 @@ on an isolated SM120 worker. Compare complete ordered results on matching batch
 layouts and check every stage against a freshly launched control. A shorter
 host forward call can move a GPU wait into the sampler's CSR initialization.
 Use GPU timestamps and HTTP completion times to evaluate the change.
+
+### SM120 single-CTA Decode tail (2026-12-24 · 杨浩)
+
+The [isolated baseline](rq-sm120-7702f1c7.env) pins the mixed FP8 control.
+In a fresh test process, source the file and set
+`RQ_SM120_TAIL_SINGLE_CTA=1` before engine startup. It defaults to off.
+Keep the prefix policy fixed when comparing the two plans. To roll back,
+unset this flag and restart to rebuild the captured graphs.
+
+This experiment reuses the existing FlashInfer CUDA-core decode implementation.
+The outer engine graph still captures the tail. In FlashInfer 0.6.6, the
+CUDA-core graph planner may introduce a split and a reduction even for a
+single private page. The alternative prepares an unsplit grid once per
+bucket, one CTA per row and KV head. Its schedule depends on row count,
+while the live page offsets, page IDs and last-page lengths determine the
+actual reads. It never aliases private pages between beams. A long unshared
+tail may lose useful parallelism.
+
+This choice is limited to SM120, BF16 HND Cascade, head dimension 128,
+64-token pages and FlashInfer 0.6.6. The native plan and the addresses
+of all three buffers are checked before use. Other versions use the normal
+planner. Verify `RQ_SINGLE_CTA_TAIL bucket=...` for each captured size.
+Retest the native planner contract on any library change. Check page
+changes, mixed lengths, rank stability and sustained queueing before rollout.

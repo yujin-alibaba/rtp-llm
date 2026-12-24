@@ -738,14 +738,62 @@ class RqCascadeDecodeGraph:
             paged_kv_last_page_len_buf=buffer(self.groups),
             backend="fa2",
         )
+        self.tail_indptr = buffer(rows + 1)
+        self.single_cta_requested = os.getenv("RQ_SM120_TAIL_SINGLE_CTA") == "1"
+        self.single_cta_active = False
+        self._workspace = workspace
         self.tail = BatchDecodeWithPagedKVCacheWrapper(
             workspace,
             "HND",
             use_cuda_graph=True,
-            paged_kv_indptr_buffer=buffer(rows + 1),
+            paged_kv_indptr_buffer=self.tail_indptr,
             paged_kv_indices_buffer=self.tail_indices,
             paged_kv_last_page_len_buffer=self.tail_last_page_len,
         )
+
+    def _try_single_cta_tail(self, shape, dtype):
+        # 0.6.6 decode.cuh uses get_length(batch_idx) and ignores the planned
+        # chunk size when partition_kv is false. One CTA per (row, KV head)
+        # then works for any row length. Only the page metadata varies.
+        import flashinfer
+
+        if (
+            getattr(flashinfer, "__version__", None) != "0.6.6"
+            or torch.cuda.get_device_capability() != (12, 0)
+            or torch.cuda.is_current_stream_capturing()
+            or shape[2:] != (128, 64)
+            or self.tail_indices.numel() < self.rows
+        ):
+            return
+        tail = BatchDecodeWithPagedKVCacheWrapper(
+            self._workspace, "HND", use_cuda_graph=False, use_tensor_cores=False
+        )
+        # Prime the planner with a single page per row to get the unsplit
+        # schedule. Actual page IDs, offsets and valid lengths are uploaded
+        # before ANY run, including the first capture. No KV data is reused.
+        torch.arange(self.rows + 1, out=self.tail_indptr)
+        self.tail_last_page_len.fill_(1)
+        self.tail_indices.zero_()
+        tail.plan(
+            self.tail_indptr, self.tail_indices, self.tail_last_page_len,
+            *shape, disable_split_kv=True, **dtype,
+        )
+        # Fail closed if the wrapper copies our buffers or the native plan
+        # does not use identity row mapping (DecodePlanInfo, scheduler.cuh).
+        plan = getattr(tail, "_plan_info", None)
+        if (
+            plan is None
+            or len(plan) != 10
+            or plan[0] != self.rows
+            or plan[8] or plan[9]
+            or tail._paged_kv_indptr_buf.data_ptr() != self.tail_indptr.data_ptr()
+            or tail._paged_kv_indices_buf.data_ptr() != self.tail_indices.data_ptr()
+            or tail._paged_kv_last_page_len_buf.data_ptr() != self.tail_last_page_len.data_ptr()
+        ):
+            return
+        self.tail = tail
+        self.single_cta_active = True
+        logging.info("RQ_SINGLE_CTA_TAIL bucket=%d", self.rows)
 
     def _upload_cached_layout(self, prefix_pages, tail_pages, merge_mask, last_page_len):
         # CPU staging is pinned and allocated by Torch's host allocator so each
@@ -833,7 +881,12 @@ class RqCascadeDecodeGraph:
             self.prefix_offsets = prefix_offsets
 
         tail_ids = host(tail_pages)
-        if self.tail_offsets == tail_offsets:
+        if self.single_cta_requested and self.tail_offsets is None:
+            self._try_single_cta_tail(shape, dtype)
+        if self.single_cta_active or self.tail_offsets == tail_offsets:
+            if self.tail_offsets != tail_offsets:
+                self.tail_indptr.copy_(host(tail_offsets))
+                self.tail_offsets = tail_offsets
             self.tail_indices[: len(tail_pages)].copy_(tail_ids)
             self.tail_last_page_len.copy_(last_page_len)
         else:

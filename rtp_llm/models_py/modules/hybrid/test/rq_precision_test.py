@@ -74,6 +74,7 @@ class TestPrecision(unittest.TestCase):
             os.environ,
             RQ_SM120_ACT_SCALE="0.0625",
             RQ_SM120_FUSE_DOWN="0",
+            RQ_SM120_FUSE_RMS="0",  # This stub has no RMSNorm weights.
             RQ_SM120_PREFILL_PLAN="fp8,bf16,nvfp4,bf16",
             RQ_SM120_DECODE_PLAN="fp8,bf16,fp8,bf16",
         ):
