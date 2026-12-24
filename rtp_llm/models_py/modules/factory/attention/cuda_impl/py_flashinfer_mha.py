@@ -381,8 +381,12 @@ class PyFlashinferPrefillAttnOp(object):
             self.page_size,
         )
 
+        self.plan_ragged(cu_seqlens, attn_inputs.dtype)
+        return self.fmha_params
+
+    def plan_ragged(self, cu_seqlens, dtype):
         options = {}
-        if self.no_split and get_scalar_type(attn_inputs.dtype) == torch.bfloat16:
+        if self.no_split and get_scalar_type(dtype) == torch.bfloat16:
             options["disable_split_kv"] = True
         self.prefill_wrapper.plan(
             cu_seqlens,
@@ -392,10 +396,9 @@ class PyFlashinferPrefillAttnOp(object):
             self.head_dim_qk,
             self.head_dim_vo,
             causal=True,
-            q_data_type=get_scalar_type(attn_inputs.dtype),
+            q_data_type=get_scalar_type(dtype),
             **options,
         )
-        return self.fmha_params
 
     @staticmethod
     def support(attn_inputs: PyAttentionInputs) -> bool:

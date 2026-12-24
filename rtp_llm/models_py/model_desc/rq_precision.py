@@ -33,7 +33,7 @@ def _pack4(x, scale):
 class PackedLinear(nn.Module):
     """Prepack once. Only the activation is quantized inside the decode graph."""
 
-    def __init__(self, linear, mode, scale, fuse_silu=False):
+    def __init__(self, linear, mode, scale, fuse_silu=False, norm=None):
         super().__init__()
         w = linear.weight
         if (
@@ -50,6 +50,17 @@ class PackedLinear(nn.Module):
         self.register_buffer("source", w, persistent=False)
         self.mode = mode
         self.fuse_silu = fuse_silu
+        self.norm = norm
+        if norm is not None and (
+            mode != "fp8" or fuse_silu or w.size(1) > 8192
+            or norm.weight.shape != (w.size(1),)
+            or norm.weight.device != w.device
+            or norm.weight.dtype not in (torch.bfloat16, torch.float32)
+            or not norm.weight.is_contiguous()
+            or not math.isfinite(norm.variance_epsilon)
+            or norm.variance_epsilon <= 0
+        ):
+            raise ValueError("Invalid FP8 RMSNorm producer")
         if fuse_silu and mode != "fp8":
             raise ValueError("Only FP8 down supports fused SwiGLU")
         sx = torch.tensor([scale], device=w.device, dtype=torch.float32)
@@ -70,9 +81,16 @@ class PackedLinear(nn.Module):
             raise ValueError("Invalid packed projection input")
         grad = torch.is_grad_enabled() and (
             x.requires_grad or self.source.requires_grad
+            or (self.norm is not None and self.norm.weight.requires_grad)
         )
         if grad or not x.numel():
             ref = x
+            if self.norm is not None:
+                from rtp_llm.models_py.model_desc.rq_fp8_ops import _reference
+
+                ref = _reference(
+                    x, self.norm.weight, "norm", self.norm.variance_epsilon
+                ).to(x.dtype)
             if self.fuse_silu:
                 gate, up = x.chunk(2, dim=-1)
                 ref = F.silu(gate) * up
@@ -83,15 +101,23 @@ class PackedLinear(nn.Module):
         flat = x.reshape(-1, x.size(-1)).contiguous()
         if grad:
             flat = flat.detach()
-        if self.fuse_silu:
+        if self.fuse_silu or self.norm is not None:
             from rtp_llm.models_py.model_desc.rq_fp8_ops import _produce
 
             m = flat.size(0)
             q = flat.new_empty((m, k), dtype=torch.float8_e4m3fn)
             s = self.sx
-            _produce[(m * ((k + 1023) // 1024),)](
-                flat, None, q, s, k, "silu", 0.0, "static", 1024, num_warps=4
-            )
+            if self.norm is not None:
+                # RMS requires one reduction over the complete row.
+                block = 1 << (k - 1).bit_length()
+                _produce[(m,)](
+                    flat, self.norm.weight, q, s, k, "norm",
+                    self.norm.variance_epsilon, "static", block, num_warps=4,
+                )
+            else:
+                _produce[(m * ((k + 1023) // 1024),)](
+                    flat, None, q, s, k, "silu", 0.0, "static", 1024, num_warps=4
+                )
         elif self.mode == "fp8":
             q, s = scaled_fp8_per_tensor_quant(flat, self.sx)
         else:
@@ -127,6 +153,9 @@ def phase_plans(model):
     fuse = os.getenv("RQ_SM120_FUSE_DOWN") == "1"
     if fuse and "fp8" not in (pre[3], dec[3]):
         raise ValueError("Fused SwiGLU needs an FP8 down projection")
+    fuse_rms = os.getenv("RQ_SM120_FUSE_RMS") == "1"
+    if fuse_rms and "fp8" not in (pre[0], pre[2], dec[0], dec[2]):
+        raise ValueError("RMS fusion needs an FP8 QKV or GateUp projection")
     cache = {}
 
     def build(plan):
@@ -153,9 +182,19 @@ def phase_plans(model):
                     if not isinstance(owner.act_fn, FusedSiluAndMul):
                         raise ValueError("Fused down requires SwiGLU")
                     owner.act_fn = nn.Identity()
+                norm = None
+                if fuse_rms and mode == "fp8" and attr in ("qkv_proj", "up_proj"):
+                    name = (
+                        "input_layernorm" if attr == "qkv_proj"
+                        else "post_attention_layernorm"
+                    )
+                    norm = getattr(layer, name)
+                    setattr(layer, name, nn.Identity())
                 key = (i, attr, mode)
                 if key not in cache:
-                    cache[key] = PackedLinear(getattr(owner, attr), mode, scale, fused)
+                    cache[key] = PackedLinear(
+                        getattr(owner, attr), mode, scale, fused, norm
+                    )
                 setattr(owner, attr, cache[key])
             result.append(layer)
         return nn.ModuleList(result)

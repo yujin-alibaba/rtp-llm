@@ -122,6 +122,7 @@ class Qwen3Model(GptModelBase):
 
         self.rq_fp8_phase = None
         self.rq_phase_layers = None
+        self.rq_prefill_graphs = None
         if os.getenv("RQ_SM120_PHASE_ENABLE") == "1":
             if (parallelism_config.tp_size != 1 or parallelism_config.pp_size != 1
                     or os.getenv("RQ_FP8_ENABLE") == "1"):
@@ -129,6 +130,10 @@ class Qwen3Model(GptModelBase):
             from rtp_llm.models_py.model_desc.rq_precision import phase_plans
 
             self.rq_phase_layers = nn.ModuleList(phase_plans(self))
+            if os.getenv("RQ_SM120_PREFILL_GRAPH") == "1":
+                from rtp_llm.models_py.model_desc.rq_prefill_graph import PrefillGraphs
+
+                self.rq_prefill_graphs = PrefillGraphs()
         elif os.getenv("RQ_FP8_ENABLE") == "1":
             if parallelism_config.tp_size != 1 or parallelism_config.pp_size != 1:
                 raise ValueError("RQ FP8 plans require a single GPU")
@@ -153,6 +158,17 @@ class Qwen3Model(GptModelBase):
             bool(inputs.attention_inputs.is_prefill) == (self.rq_fp8_phase == "prefill")
         ):
             layers = self.rq_fp8_layers
+        if self.rq_prefill_graphs is not None and inputs.attention_inputs.is_prefill:
+            result = self.rq_prefill_graphs.run(
+                inputs.attention_inputs, fmha_impl, self.kv_cache, hidden_states,
+                lambda x: self._rq_layers(inputs, fmha_impl, layers, x),
+            )
+            if result is not None:
+                return PyModelOutputs(result, fmha_impl.fmha_params)
+        hidden_states = self._rq_layers(inputs, fmha_impl, layers, hidden_states)
+        return PyModelOutputs(hidden_states, fmha_impl.fmha_params)
+
+    def _rq_layers(self, inputs, fmha_impl, layers, hidden_states):
         for i, decoder_layer in enumerate(layers[: self.layer_num]):
             select_block_map_for_layer(inputs.attention_inputs, i)
             hidden_states = decoder_layer(
@@ -161,7 +177,7 @@ class Qwen3Model(GptModelBase):
                 kv_cache=self.kv_cache.get_layer_cache(i) if self.kv_cache else None,
             )
         hidden_states = self.norm(hidden_states)
-        return PyModelOutputs(hidden_states, fmha_impl.fmha_params)
+        return hidden_states
 
 
 __all__ = [

@@ -110,3 +110,38 @@ These switches default to off. Set each before engine startup. Clear all four an
 * RQ_SM120_PREFILL_NO_SPLIT=1 disables split KV planning in SM120 BF16 ragged prefill (head dimension 128). This can eliminate a large merge for a short prefill batch and change rounding. Benchmark before using it for longer inputs.
 * RQ_SM120_SPLIT_PREFIX=1 lets FlashInfer split the shared prefix over KV pages in the opt-in Cascade graph. The private tail keeps its previous plan. RQ_SM120_PREFIX_GROUP sets the adjacent row count only when splitting is enabled (default 20, valid range 1 to 128). Group 50 was evaluated on the 100/100/600 workload. This setting changes reduction order and may affect candidate selection.
 * Run the SM120 view and replay tests in rtp_llm/models_py/modules/factory/attention/cuda_impl/test/test_flashinfer_prefill/test_sm120_prefill_views.py. Check result agreement and graph fallbacks at each QPS. The experimental split prefix reached the in-flight guard in one 85 QPS window. Keep it disabled pending a long-window check.
+
+### Single-stream Prefill and Beam response experiments (2026-12-24)
+
+The following three flags are independent and off by default. They were tested on
+the non-PG Qwen3 RQ SM120 phase plan, with FP8 for QKV, O and GateUp and BF16
+for Down in both phases. Set the flags on the corresponding server processes
+before launch. Restore the previous environment and restart the isolated service
+to discard graph state.
+
+* `RQ_SM120_PREFILL_GRAPH=1` requires `RQ_SM120_PHASE_ENABLE=1`. It captures
+  the repeated decoder layers and final norm of a pure ragged Prefill. Normal
+  Decode still uses the engine's configured CUDA graphs. Only inference mode,
+  one executor thread and CUDA stream, immutable weights, one stable KV pool
+  and no prefix reuse or cache export are supported. During the first 32
+  eligible Prefill calls, the third occurrence of a layout can capture a graph.
+  Warm up representative batch shapes before measuring. At most two ordered
+  length tuples of at most 2048 tokens are retained. An unmatched layout falls
+  back to eager. Capture requires extra workspace and can delay that request.
+  Check RQ_PREFILL_CAPTURE and RQ_PREFILL_REPLAY in the engine log. Neither
+  padding nor copying KV data from a prior request is allowed.
+* `RQ_SM120_FUSE_RMS=1` requires an FP8 QKV or GateUp in a phase plan.
+  Use the existing Triton norm producer once per complete row for aligned
+  widths up to 8192. Other projections retain their original norms. The STE
+  follows the BF16 reference for input, weight and gamma. Frozen packed
+  weights must be rebuilt after any update.
+* `RQ_FAST_BEAM_RESPONSE=1` on the frontend unbinds a non-streaming Beam
+  tensor once. A complete response without pending truncation can take a
+  single batch decode path. The same tokenizer, EOS, prefix and special-token
+  semantics apply. Streaming or custom stop conditions keep existing handling.
+
+Run rq_pipeline_test.py and rq_precision_test.py in models_py/modules/hybrid/test
+on an isolated SM120 worker. Compare complete ordered results on matching batch
+layouts and check every stage against a freshly launched control. A shorter
+host forward call can move a GPU wait into the sampler's CSR initialization.
+Use GPU timestamps and HTTP completion times to evaluate the change.

@@ -1,6 +1,7 @@
 import asyncio
 import copy
 import logging
+import os
 import queue
 import threading
 from typing import Any, AsyncGenerator, Dict, Iterator, List, Optional, Tuple, Union
@@ -281,6 +282,28 @@ class Pipeline(object):
                 [go.output_ids for go in generate_outputs.generate_outputs], dim=0
             )
             all_output_ids_np = all_output_ids.cpu().numpy()
+            fast = (
+                os.getenv("RQ_FAST_BEAM_RESPONSE") == "1"
+                and not generate_config.is_streaming
+                and not stop_word_str_list
+                and (not stop_word_ids or generate_config.print_stop_words)
+                and all(go.finished for go in generate_outputs.generate_outputs)
+            )
+            if fast and (
+                generate_config.ignore_eos
+                or not (all_output_ids_np == self._special_tokens.eos_token_id).any()
+            ):
+                # No sequences need truncation or stop-word processing.
+                rows = all_output_ids_np.tolist()
+                texts = self.tokenizer.batch_decode(
+                    rows, skip_special_tokens=generate_config.skip_special_tokens, **kwargs
+                )
+                prefix = generate_config.out_prefix or ""
+                return (
+                    [prefix + text.rstrip("\uFFFD") for text in texts],
+                    [len(row) for row in rows],
+                    ouput_tokens_list,
+                )
             if not generate_config.ignore_eos:
                 processed_tokens_np_list = batch_remove_padding_eos(
                     all_output_ids_np, self._special_tokens.eos_token_id

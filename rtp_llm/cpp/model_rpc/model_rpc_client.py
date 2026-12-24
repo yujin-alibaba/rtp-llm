@@ -1,5 +1,6 @@
 import functools
 import logging
+import os
 from typing import AsyncGenerator
 
 import grpc
@@ -268,6 +269,17 @@ def trans_output(
 
     outputs_py = GenerateOutputs()
     input_token_ids = input_py.token_ids.reshape(1, -1)
+
+    # Non-streaming Beam already arrives as a single int tensor. Unbind
+    # once to keep the public per-output API without N indexed dispatches.
+    if (
+        os.getenv("RQ_FAST_BEAM_RESPONSE") == "1"
+        and all_output_ids is not None
+        and all_output_ids.size(0) == num_outputs
+        and input_py.generate_config.has_num_beams()
+        and not input_py.generate_config.is_streaming
+    ):
+        all_output_ids = all_output_ids.unbind(0)
 
     # 遍历每个 beam/output
     for i in range(num_outputs):
