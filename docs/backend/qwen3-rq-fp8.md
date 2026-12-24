@@ -101,3 +101,12 @@ Each plan accepts bf16, fp8, nvfp4, or a comma-separated list in QKV, output, Ga
 The frozen BF16 weights remain in memory. Identical layer, projection and precision triples share their packed copy. This costs extra memory, especially with two precision formats. Rebuild after a weight change. The explicit gradient path uses a BF16 straight-through surrogate for inputs and weights. It does not differentiate rounding. Run the SM120 numerical checks in rtp_llm/models_py/modules/hybrid/test/rq_precision_test.py and the TestRqCascadeLayout cases. Validate ranking against a separate BF16 reference before adoption. A full set of returned candidates alone cannot validate equivalence.
 
 Unset RQ_SM120_PHASE_ENABLE and RQ_ENABLE_CASCADE_GRAPH, restore the previous graph and capacity configuration, then restart on the BF16 checkpoint for rollback.
+
+### SM120 pipeline experiments · 2026-12-24 · 杨浩
+
+These switches default to off. Set each before engine startup. Clear all four and restart to restore the previous path.
+
+* RQ_SM120_PREFILL_DIRECT_QKV=1 passes the BF16 NHD views from RoPE directly to ragged FlashInfer. KV writes and cache-store callbacks keep their original order. Incompatible layouts still repack. This is independent of Decode.
+* RQ_SM120_PREFILL_NO_SPLIT=1 disables split KV planning in SM120 BF16 ragged prefill (head dimension 128). This can eliminate a large merge for a short prefill batch and change rounding. Benchmark before using it for longer inputs.
+* RQ_SM120_SPLIT_PREFIX=1 lets FlashInfer split the shared prefix over KV pages in the opt-in Cascade graph. The private tail keeps its previous plan. RQ_SM120_PREFIX_GROUP sets the adjacent row count only when splitting is enabled (default 20, valid range 1 to 128). Group 50 was evaluated on the 100/100/600 workload. This setting changes reduction order and may affect candidate selection.
+* Run the SM120 view and replay tests in rtp_llm/models_py/modules/factory/attention/cuda_impl/test/test_flashinfer_prefill/test_sm120_prefill_views.py. Check result agreement and graph fallbacks at each QPS. The experimental split prefix reached the in-flight guard in one 85 QPS window. Keep it disabled pending a long-window check.

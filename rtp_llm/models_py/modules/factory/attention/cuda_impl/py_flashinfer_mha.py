@@ -336,6 +336,16 @@ class PyFlashinferPrefillAttnOp(object):
         self.page_size = attn_configs.kernel_tokens_per_block
         # TODO: maybe use v_head_dim
         self.head_dim_vo = attn_configs.size_per_head
+        self.direct_qkv = os.getenv("RQ_SM120_PREFILL_DIRECT_QKV") == "1"
+        self.no_split = os.getenv("RQ_SM120_PREFILL_NO_SPLIT") == "1"
+        if self.direct_qkv or self.no_split:
+            enabled = (
+                torch.cuda.get_device_capability() == (12, 0)
+                and backend in ("auto", "fa2")
+                and self.head_dim_qk == 128
+            )
+            self.direct_qkv &= enabled
+            self.no_split &= enabled
         self.prefill_wrapper = BatchPrefillWithRaggedKVCacheWrapper(
             self.g_workspace_buffer,
             backend=backend,
@@ -371,6 +381,9 @@ class PyFlashinferPrefillAttnOp(object):
             self.page_size,
         )
 
+        options = {}
+        if self.no_split and get_scalar_type(attn_inputs.dtype) == torch.bfloat16:
+            options["disable_split_kv"] = True
         self.prefill_wrapper.plan(
             cu_seqlens,
             cu_seqlens,
@@ -380,6 +393,7 @@ class PyFlashinferPrefillAttnOp(object):
             self.head_dim_vo,
             causal=True,
             q_data_type=get_scalar_type(attn_inputs.dtype),
+            **options,
         )
         return self.fmha_params
 
@@ -388,6 +402,21 @@ class PyFlashinferPrefillAttnOp(object):
         return (
             attn_inputs.prefix_lengths.numel() <= 0
             or attn_inputs.prefix_lengths.sum().item() == 0
+        )
+
+    def supports_views(self, q, k, v) -> bool:
+        # FA2 accepts independent NHD views. Retain the old repack for layouts
+        # with dissimilar K/V strides, including non-contiguous head dimensions.
+        return (
+            self.direct_qkv
+            and q.ndim == k.ndim == v.ndim == 3
+            and q.shape[1:] == (self.local_head_num, self.head_dim_qk)
+            and k.shape[1:] == (self.local_kv_head_num, self.head_dim_qk)
+            and k.shape == v.shape
+            and q.size(0) == k.size(0)
+            and q.stride(-1) == k.stride(-1) == 1
+            and k.stride() == v.stride()
+            and q.dtype == k.dtype == v.dtype == torch.bfloat16
         )
 
     ## 1. pure prefill attn: qkv contains q and k,v
@@ -510,6 +539,7 @@ class PyFlashinferPrefillImplBase(FMHAImplBase):
         layer_idx: int = 0,
     ) -> torch.Tensor:
         """Common forward implementation for all prefill implementations."""
+        views = None
         # Apply RoPE and KV Cache processing
         if self.need_rope_kv_cache:
             if self.rope_impl is not None:
@@ -523,14 +553,21 @@ class PyFlashinferPrefillImplBase(FMHAImplBase):
             self.kv_cache_write_op.forward(key, value, kv_cache)
 
             # Pass query to FMHA (for paged) or reconstruct qkv (for ragged)
-            qkv = self._prepare_fmha_input(query, key, value)
+            if isinstance(self.fmha_impl, PyFlashinferPrefillAttnOp) and (
+                self.fmha_impl.supports_views(query, key, value)
+            ):
+                views = (query, key, value)
+            else:
+                qkv = self._prepare_fmha_input(query, key, value)
 
         # Apply write cache store if needed
         common.apply_write_cache_store(
             self.write_cache_store_impl, self.attn_inputs, kv_cache
         )
 
-        # Execute FMHA forward
+        # Ragged FA2 already consumes three tensors. Avoid cat + split.
+        if views is not None:
+            return self.fmha_impl.prefill_wrapper.run(*views)
         return self.fmha_impl.forward(qkv, kv_cache)
 
     def _prepare_fmha_input(
@@ -663,6 +700,13 @@ class RqCascadeDecodeGraph:
     min_prefix_pages = 4
 
     def __init__(self, workspace, rows, max_pages):
+        # Keep the policy fixed across capture, planning and graph replay.
+        # Only split the full shared prefix, never the per-row tail.
+        self.split_prefix = os.getenv("RQ_SM120_SPLIT_PREFIX") == "1"
+        if self.split_prefix:
+            self.group_size = int(os.getenv("RQ_SM120_PREFIX_GROUP", "20"))
+            if not 1 <= self.group_size <= 128:
+                raise ValueError("RQ_SM120_PREFIX_GROUP must be in [1, 128]")
         self.merge_state_in_place = _rq_cascade_merge()
         self.rows = rows
         self.groups = (rows + self.group_size - 1) // self.group_size
@@ -780,7 +824,8 @@ class RqCascadeDecodeGraph:
         else:
             self.prefix.plan(
                 self.q_offsets, host(prefix_offsets), prefix_ids,
-                host([page_size] * self.groups), *shape, disable_split_kv=True, **dtype,
+                host([page_size] * self.groups), *shape,
+                disable_split_kv=not self.split_prefix, **dtype,
             )
             self.prefix_offsets = prefix_offsets
 

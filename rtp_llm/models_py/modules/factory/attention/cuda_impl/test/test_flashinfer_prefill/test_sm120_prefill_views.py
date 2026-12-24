@@ -1,0 +1,183 @@
+"""Verify the opt-in SM120 ragged prefill shortcut and its fallback."""
+
+import unittest
+from types import SimpleNamespace
+from unittest.mock import patch
+
+import torch
+from rtp_llm.models_py.modules.factory.attention.cuda_impl import (
+    py_flashinfer_mha as mha,
+)
+
+
+class TestSm120Views(unittest.TestCase):
+    @staticmethod
+    def op():
+        # Skip the GPU workspace and JIT for the routing tests.
+        return SimpleNamespace(
+            direct_qkv=True,
+            local_head_num=16,
+            local_kv_head_num=8,
+            head_dim_qk=128,
+            head_dim_vo=128,
+        )
+
+    @staticmethod
+    def tensors(size, device="cpu"):
+        x = torch.randn(size, 32, 128, dtype=torch.bfloat16, device=device)
+        return x.split((16, 8, 8), dim=1)
+
+    def test_strides(self):
+        op = self.op()
+        accept = mha.PyFlashinferPrefillAttnOp.supports_views
+        for m in (0, 1, 7, 65):
+            q, k, v = self.tensors(m)
+            self.assertTrue(accept(op, q, k, v))
+            self.assertFalse(accept(op, q.float(), k, v))
+            self.assertFalse(accept(op, q, k, v[:, :4]))
+            if m > 1:
+                self.assertFalse(accept(op, q, k, v.contiguous()))
+            op.direct_qkv = False
+            self.assertFalse(accept(op, q, k, v))
+            op.direct_qkv = True
+
+    def test_cache_order_and_fallback(self):
+        q, k, v = self.tensors(17)
+
+        class Fake(mha.PyFlashinferPrefillAttnOp):
+            def __init__(self):
+                self.__dict__.update(vars(TestSm120Views.op()))
+                self.prefill_wrapper = SimpleNamespace(run=self.run)
+
+            def run(self, a, b, c):
+                calls.append("run")
+                for received, source in zip((a, b, c), (q, k, v)):
+                    torch.testing.assert_close(received, source, rtol=0, atol=0)
+                return a
+
+            def __del__(self):
+                pass
+
+        op = Fake()
+
+        def pack(*args):
+            calls.append("pack")
+            return torch.cat(args, 1)
+
+        impl = SimpleNamespace(
+            need_rope_kv_cache=True,
+            rope_impl=None,
+            _split_qkv=lambda _: (q, k, v),
+            kv_cache_write_op=SimpleNamespace(
+                forward=lambda *args: calls.append("write")
+            ),
+            fmha_impl=op,
+            _prepare_fmha_input=pack,
+            write_cache_store_impl=None,
+            attn_inputs=None,
+        )
+        with patch.object(
+            mha.common, "apply_write_cache_store", lambda *args: calls.append("store")
+        ):
+            for direct in (True, False):
+                calls = []
+                op.direct_qkv = direct
+                result = mha.PyFlashinferPrefillImplBase.forward(impl, None, None)
+                self.assertEqual(
+                    calls, ["write"] + ([] if direct else ["pack"]) + ["store", "run"]
+                )
+                torch.testing.assert_close(result, q)
+
+    @unittest.skipUnless(
+        torch.cuda.is_available() and torch.cuda.get_device_capability() == (12, 0),
+        "SM120",
+    )
+    def test_flashinfer_ragged(self):
+        torch.manual_seed(481)
+        ws = torch.empty(128 * 1024 * 1024, dtype=torch.uint8, device="cuda")
+        wrapper = mha.BatchPrefillWithRaggedKVCacheWrapper(ws, backend="fa2")
+        for lens in ((97,), (31, 83), (256, 13, 77)):
+            ptr = torch.tensor([0, *lens], dtype=torch.int32).cumsum(
+                0, dtype=torch.int32
+            )
+            for no_split in (True, False):
+                wrapper.plan(
+                    ptr,
+                    ptr,
+                    16,
+                    8,
+                    128,
+                    128,
+                    causal=True,
+                    q_data_type=torch.bfloat16,
+                    disable_split_kv=no_split,
+                )
+                q, k, v = self.tensors(sum(lens), "cuda")
+                ref = wrapper.run(*torch.cat((q, k, v), dim=1).split((16, 8, 8), dim=1))
+                torch.testing.assert_close(wrapper.run(q, k, v), ref, rtol=0, atol=0)
+
+    @unittest.skipUnless(
+        torch.cuda.is_available() and torch.cuda.get_device_capability() == (12, 0),
+        "SM120",
+    )
+    @patch.dict(
+        "os.environ",
+        RQ_SM120_SPLIT_PREFIX="1",
+        RQ_SM120_PREFIX_GROUP="50",
+        RQ_CASCADE_SM120_JIT="1",
+        RQ_CASCADE_ASYNC_METADATA="1",
+    )
+    def test_split_prefix_replay(self):
+        from flashinfer import BatchDecodeWithPagedKVCacheWrapper
+
+        torch.manual_seed(200)
+        ws = torch.empty(128 * 1024**2, dtype=torch.uint8, device="cuda")
+
+        def run(m):
+            cas = mha.RqCascadeDecodeGraph(ws, m, 16)
+            plain = BatchDecodeWithPagedKVCacheWrapper(ws, "HND")
+            q = torch.randn(m, 16, 128, dtype=torch.bfloat16, device="cuda")
+            kv = torch.randn((m * 14, 2, 8, 64, 128), dtype=q.dtype, device=q.device)
+            stream = torch.cuda.Stream()
+            stream.wait_stream(torch.cuda.current_stream())
+            with torch.cuda.stream(stream):
+                for j, n in enumerate((0, 11, 4, 8, 11, 11, 0)):
+                    pages = n + 1
+                    ptr = torch.arange(m + 1, dtype=torch.int32) * pages
+                    ids = torch.arange(m * pages, dtype=torch.int32).reshape(m, pages)
+                    for k in range(0, m, 100):
+                        ids[k : k + 100, :n] = ids[k, :n].clone()
+                    if j == 3:
+                        ids[-20:, 0] += 7
+                    ids = (ids.flatten() + j * 17) % (14 * m)
+                    lens = torch.full((m,), 1 + j * 8, dtype=torch.int32)
+                    plain.plan(
+                        ptr,
+                        ids,
+                        lens,
+                        16,
+                        8,
+                        128,
+                        64,
+                        q_data_type=q.dtype,
+                        kv_data_type=q.dtype,
+                    )
+                    ref = plain.run(q, kv)
+                    cas.plan(ptr, ids, lens, 16, 8, 128, 64)
+                    for _ in range(3):
+                        eager = cas.run(q, kv)
+                    if j == 0:
+                        g = torch.cuda.CUDAGraph()
+                        with torch.cuda.graph(g, stream=stream):
+                            out = cas.run(q, kv)
+                    g.replay()
+                    torch.cuda.synchronize()
+                    torch.testing.assert_close(out, eager, atol=0, rtol=0)
+                    torch.testing.assert_close(out, ref, atol=0.01, rtol=0.02)
+
+        for m in (100, 200, 300, 400):
+            run(m)
+
+
+if __name__ == "__main__":
+    unittest.main()
