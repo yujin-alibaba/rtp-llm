@@ -121,7 +121,15 @@ class Qwen3Model(GptModelBase):
         )
 
         self.rq_fp8_phase = None
-        if os.getenv("RQ_FP8_ENABLE") == "1":
+        self.rq_phase_layers = None
+        if os.getenv("RQ_SM120_PHASE_ENABLE") == "1":
+            if (parallelism_config.tp_size != 1 or parallelism_config.pp_size != 1
+                    or os.getenv("RQ_FP8_ENABLE") == "1"):
+                raise ValueError("RQ phase plans require single GPU and RQ_FP8_ENABLE=0")
+            from rtp_llm.models_py.model_desc.rq_precision import phase_plans
+
+            self.rq_phase_layers = nn.ModuleList(phase_plans(self))
+        elif os.getenv("RQ_FP8_ENABLE") == "1":
             if parallelism_config.tp_size != 1 or parallelism_config.pp_size != 1:
                 raise ValueError("RQ FP8 plans require a single GPU")
             from rtp_llm.models_py.model_desc.rq_fp8 import build_plan
@@ -139,7 +147,9 @@ class Qwen3Model(GptModelBase):
         if fmha_impl is None:
             fmha_impl = self.prepare_fmha_impl(inputs)
         layers = self.layers
-        if self.rq_fp8_phase in ("prefill", "decode") and (
+        if self.rq_phase_layers is not None:
+            layers = self.rq_phase_layers[0 if inputs.attention_inputs.is_prefill else 1]
+        elif self.rq_fp8_phase in ("prefill", "decode") and (
             bool(inputs.attention_inputs.is_prefill) == (self.rq_fp8_phase == "prefill")
         ):
             layers = self.rq_fp8_layers

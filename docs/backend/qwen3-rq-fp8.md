@@ -67,3 +67,37 @@ def calibrate(model, replay, path):
 ```
 
 Run `python rtp_llm/models_py/modules/hybrid/test/rq_fp8_test.py -v` against a matching installed CUDA build. Check that the tests execute on SM120. Compare ranking, output validity, memory and tail latency before enabling a mode.
+
+## SM120 phase plans and shared KV pages · 2026-12-24 · 杨浩
+
+These experimental options are off by default. Use a fresh single-GPU Qwen3 process with the original BF16 checkpoint. Keep a BF16 control. The two paths below are independent.
+
+### Decode with shared pages
+
+```sh
+export RQ_SM120_FLASHINFER_DECODE_KV=1 ENABLE_CUDA_GRAPH=1
+export RQ_SM120_XQA=0 ENABLE_XQA=0
+export RQ_ENABLE_CASCADE_GRAPH=1 RQ_CASCADE_SM120_JIT=1
+export RQ_CASCADE_ASYNC_METADATA=1
+# Example for the isolated 100/100/600 test
+export DECODE_CAPTURE_CONFIG=100,200,300,400 CONCURRENCY_LIMIT=400
+```
+
+Check the actual engine max_generate_batch_size against the largest graph bucket before capture. The 400-row test failed a CSR mask length check with capacity 128. Size KV memory, the token budget and ingress limits separately for the intended workload. A 400-row bucket does not imply a safe client concurrency of 400.
+
+Use this on FlashInfer HND, BF16 KV, page size 64, head dimension 128, the standard decode wrapper and 20–512 graph rows. Verify a real RQ_CASCADE_GRAPH_ACTIVE log for each exercised bucket. In groups of 20 adjacent rows the planner compares physical page IDs and keeps the final page private. Four or more identical full pages enable a paged FA2 prefix and a per-row decode tail, merged through log-sum-exp. Short matches use the full tail with the prefix masked. No reuse across unrelated requests is assumed. RQ_CASCADE_SM120_JIT builds the FlashInfer merge if the local package lacks an SM120 image. Async metadata updates require identical offsets and pinned CPU buffers. Disable RQ_ENABLE_CASCADE_GRAPH to restore ordinary decode.
+
+### Projection precision
+
+```sh
+export RQ_FP8_ENABLE=0 RQ_SM120_PHASE_ENABLE=1
+export RQ_SM120_PREFILL_PLAN=nvfp4 RQ_SM120_DECODE_PLAN=fp8
+export RQ_SM120_ACT_SCALE="${MY_CALIBRATED_SCALE:?supply a validated scale}"
+export RQ_SM120_FUSE_DOWN=0
+```
+
+Each plan accepts bf16, fp8, nvfp4, or a comma-separated list in QKV, output, GateUp, Down order. For example, bf16,bf16,fp8,fp8 limits quantization to the MLP. The selector follows is_prefill once per forward. Do not assume it splits a mixed batch into sub-batches. Only aligned bias-free CUDA BF16 projections are eligible. FUSE_DOWN=1 enables the existing SwiGLU + static FP8 producer for FP8 Down projections. Use the activation scale explicitly. In FP8 the E4M3 representable limit is 448 times that scale. NVFP4 uses reciprocal global factors for inputs and weights plus block scales. Neither experimental scale is a production calibration.
+
+The frozen BF16 weights remain in memory. Identical layer, projection and precision triples share their packed copy. This costs extra memory, especially with two precision formats. Rebuild after a weight change. The explicit gradient path uses a BF16 straight-through surrogate for inputs and weights. It does not differentiate rounding. Run the SM120 numerical checks in rtp_llm/models_py/modules/hybrid/test/rq_precision_test.py and the TestRqCascadeLayout cases. Validate ranking against a separate BF16 reference before adoption. A full set of returned candidates alone cannot validate equivalence.
+
+Unset RQ_SM120_PHASE_ENABLE and RQ_ENABLE_CASCADE_GRAPH, restore the previous graph and capacity configuration, then restart on the BF16 checkpoint for rollback.
