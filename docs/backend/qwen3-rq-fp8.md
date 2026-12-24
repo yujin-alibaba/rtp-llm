@@ -244,3 +244,33 @@ broaden the capture window, or change attention page boundaries.
 Keep the original KV page size to isolate this change. Check capture
 and replay logs as well as memory headroom. Unique or rarely repeated
 layouts may not benefit. Unset the variable and restart to revert.
+
+## Opportunistic Prefill and Decode on SM120
+
+Start the normal engine with `RQ_SM120_DUAL_STREAM=1` for the experimental
+two-stream path. It defaults off. Restart with the variable unset to revert.
+Use the single-device dense Qwen3 Python model, FIFO scheduler, CUDA Graph,
+fused prefill/decode role and local KV with reuse disabled. Speculative
+decoding and distributed execution are excluded. Verify
+`RQ_DUAL requested=1 enabled=1` at startup. Test the specific model
+and graph layouts before enabling this in a new workload.
+
+On the last generation step of a single Beam request the scheduler may
+admit a single already queued request if both requests qualify and fit
+the token and batch limits. Two or more waiting requests keep the
+original scheduler so that a backlog can drain in larger batches. It adds no batching timer. With no partner it
+immediately runs the existing decode. Prefill uses the original stream.
+The old request runs on a high-priority CUDA stream after input preparation.
+Both use separate model inputs and sampler calls. CUDA events join the
+streams before dispatching Decode and then Prefill. The join can delay
+the old response. Keep graph, attention, and KV workspaces independent.
+Projection precision is configured separately from scheduling.
+
+Count `csr_timing[stage=prefill]` records with a positive `gen_batch` to
+measure pairing. For a separate diagnostic run, set
+`RQ_SM120_DUAL_TRACE=1` to record GPU event times in milliseconds relative
+to the Prefill start. Event windows include gaps between kernels. This
+option adds synchronization and should stay off in capacity tests.
+Measure tail latency, admission delay, and output agreement at fixed
+arrival rates. A higher pairing fraction alone does not imply higher
+sustainable throughput.

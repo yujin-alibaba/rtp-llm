@@ -125,9 +125,29 @@ bool FIFOScheduler::evaluateRunningMemory(const list<GenerateStreamPtr>& streams
             return true;
         }
     }
-    // prefill and decode not mixed together
+    // Never hold a decode waiting for a partner. Admit only the FIFO head,
+    // and only on the last step, so that different Beam depths never share
+    // a sampler call or become a mixed-depth decode batch on the next tick.
     if (!running_streams_.empty()) {
-        return false;
+        // A backlog needs the original multi-request batching path. Draining
+        // just one request per decode can otherwise lock out larger batches.
+        if (!rq_dual_stream_ || running_streams_.size() != 1 || !streams.empty() ||
+            !loading_cache_streams_.empty() || waiting_streams_.size() != 1 ||
+            waiting_streams_.front() != new_stream || !new_stream->isContextStream()) {
+            return false;
+        }
+        const auto& active = running_streams_.front();
+        auto eligible = [](const GenerateStreamPtr& s) {
+            return !s->forceBatch() && !s->isFakeStream() && s->hasNumBeams() &&
+                   !s->isStreaming() && s->generateConfig()->max_new_tokens > 1;
+        };
+        if (!eligible(active) || !eligible(new_stream) || active->isContextStream() ||
+            active->outputTokenLen() + 1 != static_cast<size_t>(active->generateConfig()->max_new_tokens)) {
+            return false;
+        }
+        return active->currentBatchSize() > 0 && new_stream->contextLength() > 0 &&
+               running_streams_.size() + 1 <= max_generate_batch_size_ &&
+               size_t(active->currentBatchSize()) + size_t(new_stream->contextLength()) < max_batch_tokens_size_;
     }
     if (running_streams_.size() + streams.size() + 1 > max_generate_batch_size_) {
         return false;

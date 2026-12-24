@@ -2,6 +2,11 @@
 #include "rtp_llm/cpp/cache/KVCacheManager.h"
 #include "rtp_llm/models_py/bindings/core/ExecOps.h"
 #include <cstdlib>
+#if USING_CUDA
+#include <ATen/cuda/CUDAEvent.h>
+#include <c10/cuda/CUDAGuard.h>
+#include <c10/cuda/CUDACachingAllocator.h>
+#endif
 #include <memory>
 #include "rtp_llm/cpp/utils/StatusUtil.h"
 #include "rtp_llm/cpp/utils/ProfilingScope.h"
@@ -123,7 +128,12 @@ NormalExecutor::NormalExecutor(std::shared_ptr<autil::LockFreeThreadPool> thread
 }
 
 absl::Status NormalExecutor::process(const std::list<GenerateStreamPtr>& streams) {
-    StreamGroups                   stream_groups(streams);
+    StreamGroups stream_groups(streams);
+#if USING_CUDA
+    if (rq_dual_stream_ && stream_groups.totalContextBatchSize() && stream_groups.totalDecodeBatchSize()) {
+        return processRqPair(stream_groups);
+    }
+#endif
     RtpLLMExecutorMetricsCollector executor_collector;
     RtpLLMTokenPSMetricsCollector  tps_collector;
     GptModelInputs                 model_input;
@@ -216,6 +226,84 @@ absl::Status NormalExecutor::process(const std::list<GenerateStreamPtr>& streams
         return result;
     }
 }
+
+#if USING_CUDA
+absl::Status NormalExecutor::processRqPair(const StreamGroups& groups) {
+    // Keep the native batch format, logits, CSR and Beam state independent.
+    // Only GPU work overlaps. The host calls the model on one thread.
+    StreamGroups decode(groups.decodeStreams()), prefill(groups.contextStreams());
+    model_->releaseBuffers();
+    CHECK_AND_RETURN_REF(di, batch_stream_processor_->gatherModelInput(decode));
+    CHECK_AND_RETURN_REF(pi, batch_stream_processor_->gatherModelInput(prefill));
+    for (const auto* in : {&di, &pi}) {
+        if (in->kv_cache_update_mapping.defined()) {
+            cache_manager_->blockBatchCopy(in->kv_cache_update_mapping);
+        }
+    }
+    const auto main = c10::cuda::getCurrentCUDAStream();
+    // Use one stable high-priority stream per engine worker.
+    static thread_local const auto side = c10::cuda::getStreamFromPool(true, main.device_index());
+    at::cuda::CUDAEvent ready, done;
+    static const bool trace = std::getenv("RQ_SM120_DUAL_TRACE") && std::string(std::getenv("RQ_SM120_DUAL_TRACE")) == "1";
+    at::cuda::CUDAEvent p0(cudaEventDefault), p1(cudaEventDefault), d0(cudaEventDefault), d1(cudaEventDefault);
+    if (trace) p0.record(main);
+    ready.record(main);
+    const auto start = autil::TimeUtility::currentTimeInMicroSeconds();
+    auto po = model_->forward(pi);
+    if (trace) p1.record(main);
+    const auto middle = autil::TimeUtility::currentTimeInMicroSeconds();
+    GptModelOutputs dout;
+    try {
+        c10::cuda::CUDAStreamGuard guard(side);
+        ready.block(side);
+        if (trace) d0.record(side);
+        dout = model_->forward(di);
+        if (trace) d1.record(side);
+        done.record(side);
+    } catch (...) {
+        side.synchronize();
+        throw;
+    }
+    done.block(main);
+    // The sampler consumes decode tensors on main after the event. Prevent
+    // the allocator from recycling them early on their allocation stream.
+    auto retain = [&](const torch::Tensor& x) {
+        if (x.defined() && x.is_cuda()) {
+            c10::cuda::CUDACachingAllocator::recordStream(x.storage().data_ptr(), main);
+        }
+    };
+    retain(dout.logits);
+    retain(dout.hidden_states);
+    retain(dout.all_hidden_states);
+    retain(dout.all_logits);
+    retain(dout.softmax_result);
+    for (const auto& t : dout.moe_gating) retain(t);
+    const auto end = autil::TimeUtility::currentTimeInMicroSeconds();
+    RTP_LLM_LOG_INFO("csr_timing[stage=prefill] start_abs_us=%ld, forward_us=%ld, ctx_batch=%zu, gen_batch=%zu",
+                     start, middle - start, prefill.totalContextBatchSize(), decode.totalDecodeBatchSize());
+    auto finish = [&](const StreamGroups& batch, const GptModelInputs& input,
+                      GptModelOutputs& output, int64_t forward_us) -> absl::Status {
+        RtpLLMExecutorMetricsCollector c;
+        RtpLLMTokenPSMetricsCollector tps;
+        c.model_forward_us = forward_us;
+        CHECK_AND_RETURN_REF(rq_sample_input, batch_stream_processor_->gatherSamplerInput(batch, input, output));
+        auto sample = sampler_->forward(rq_sample_input);
+        auto status = batch_stream_processor_->dispatch(batch, {std::move(output), std::move(sample)});
+        reportMetrics(batch, c, tps);
+        return status;
+    };
+    auto status = finish(decode, di, dout, end - middle);
+    if (status.ok()) status = finish(prefill, pi, po, middle - start);
+    if (trace) {
+        p1.synchronize();
+        d1.synchronize();
+        RTP_LLM_LOG_INFO("RQ_DUAL_TIMING p_end=%.4f d_begin=%.4f d_end=%.4f",
+                         p0.elapsed_time(p1), p0.elapsed_time(d0), p0.elapsed_time(d1));
+    }
+    model_->releaseBuffers();
+    return status;
+}
+#endif
 
 void NormalExecutor::reportMetrics(const StreamGroups&             stream_groups,
                                    RtpLLMExecutorMetricsCollector& executor_collector,

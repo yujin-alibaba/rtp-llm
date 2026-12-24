@@ -40,6 +40,8 @@ public:
     absl::Status                                 stop() override;
     bool                                         empty() override;
 
+    // Set once before the loop starts, only by a compatible normal executor.
+    void enableRqDualStream() { rq_dual_stream_ = true; }
     void reportMetrics();
 
 public:
@@ -58,6 +60,7 @@ private:
     void addStreamToNewState(const GenerateStreamPtr& stream, StreamState new_state);
     void evaluateWaitingStreams(std::list<GenerateStreamPtr>& streams);
     void cancelStreams(std::list<GenerateStreamPtr>& streams);
+    bool rq_dual_stream_ = false;
     bool checkInputLength(const GenerateStreamPtr& stream);
 
 protected:

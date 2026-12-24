@@ -36,6 +36,7 @@ public:
                                RtpLLMExecutorMetricsCollector& executor_collector,
                                RtpLLMTokenPSMetricsCollector&  tps_collector);
 
+    void enableRqDualStream() { rq_dual_stream_ = true; }
     void setBatchProcessor(std::unique_ptr<NormalBatchStreamProcessor> processor) {
         batch_stream_processor_ = std::move(processor);
     }
@@ -51,6 +52,10 @@ public:
     bool updateEplbConfig(const EPLBConfig& config) override;
 
 private:
+    bool rq_dual_stream_ = false;
+#if USING_CUDA
+    absl::Status processRqPair(const StreamGroups& groups);
+#endif
     std::unique_ptr<ModelBase>                                               model_;
     std::unique_ptr<Sampler>                                                 sampler_;
     std::unique_ptr<NormalBatchStreamProcessor>                              batch_stream_processor_;
