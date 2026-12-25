@@ -80,16 +80,62 @@ bool tryBeamTailCopy(const KVCacheManager& manager, const torch::Tensor& mapping
     const auto  count = mapping.size(0) * c.layer_num;
     auto host = torch::empty({2, count, 1}, torch::TensorOptions().dtype(torch::kInt64).pinned_memory(true));
     auto ptrs = host.data_ptr<int64_t>();
-    for (int64_t i = 0; i < mapping.size(0); ++i) {
-        for (uint32_t layer = 0; layer < c.layer_num; ++layer) {
-            auto src = manager.convertIndexToAddr(ids[2 * i], layer);
-            auto dst = manager.convertIndexToAddr(ids[2 * i + 1], layer);
-            if (!src.kv_addr || !dst.kv_addr || src.kv_scale_addr || dst.kv_scale_addr) {
+    static const bool direct = enabled("RQ_SM120_KV_LAYER_BASES");
+    static const bool verify = enabled("RQ_SM120_KV_CHECK_BASES");
+    // The single MHA pool uses a 2-D tensor per layer. Resolve each base
+    // once per invocation, never across page recycling or pool changes.
+    const auto fill_by_layer = [&]() {
+        const auto layout = manager.allLayerCacheBase();
+        const auto& layers = layout.layers_to_kv_buffer_ptrs;
+        if (layers.size() != c.layer_num || !c.block_num) {
+            return false;
+        }
+        for (int64_t i = 0; i < mapping.numel(); ++i) {
+            if (ids[i] < 0 || uint32_t(ids[i]) >= c.block_num) {
                 return false;
             }
-            const auto j    = i * c.layer_num + layer;
-            ptrs[j]         = reinterpret_cast<int64_t>(src.kv_addr) + offset;
-            ptrs[count + j] = reinterpret_cast<int64_t>(dst.kv_addr) + offset;
+        }
+        for (uint32_t layer = 0; layer < c.layer_num; ++layer) {
+            const auto& t = layers[layer];
+            if (!t.defined() || !t.is_cuda() || t.dim() != 2 || !t.is_contiguous() ||
+                t.size(0) != c.block_num || t.stride(0) * t.element_size() != Plan::page ||
+                t.scalar_type() != torch::kBFloat16) {
+                return false;
+            }
+            const auto first = manager.convertIndexToAddr(0, layer);
+            if (first.kv_addr != t.data_ptr() || first.kv_scale_addr) {
+                return false;
+            }
+            const auto base = reinterpret_cast<int64_t>(first.kv_addr) + int64_t(offset);
+            for (int64_t i = 0; i < mapping.size(0); ++i) {
+                const auto j = i * c.layer_num + layer;
+                ptrs[j] = base + int64_t(ids[2 * i]) * int64_t(Plan::page);
+                ptrs[count + j] = base + int64_t(ids[2 * i + 1]) * int64_t(Plan::page);
+            }
+        }
+        return true;
+    };
+    const bool fast = (direct || verify) && fill_by_layer();
+    if (!fast || verify) {
+        for (int64_t i = 0; i < mapping.size(0); ++i) {
+            for (uint32_t layer = 0; layer < c.layer_num; ++layer) {
+                auto src = manager.convertIndexToAddr(ids[2 * i], layer);
+                auto dst = manager.convertIndexToAddr(ids[2 * i + 1], layer);
+                if (!src.kv_addr || !dst.kv_addr || src.kv_scale_addr || dst.kv_scale_addr) {
+                    return false;
+                }
+                const auto j = i * c.layer_num + layer;
+                const auto from = reinterpret_cast<int64_t>(src.kv_addr) + int64_t(offset);
+                const auto to = reinterpret_cast<int64_t>(dst.kv_addr) + int64_t(offset);
+                if (fast) {
+                    RTP_LLM_CHECK(ptrs[j] == from && ptrs[count + j] == to);
+                }
+                ptrs[j] = from;
+                ptrs[count + j] = to;
+            }
+        }
+        if (verify) {
+            RTP_LLM_LOG_INFO("RQ_LAYER_CHECK fast=%d pairs=%ld", int(fast), long(count));
         }
     }
     // Expand the head offsets on device. Transfer just two addresses per
