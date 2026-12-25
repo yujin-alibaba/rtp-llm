@@ -1,5 +1,8 @@
 #include "rtp_llm/cpp/normal_engine/NormalGenerateStream.h"
 
+#include <cstdlib>
+#include <cstring>
+
 namespace rtp_llm {
 
 ErrorResult<GenerateOutputs> NormalGenerateStream::nextOutput() {
@@ -36,11 +39,23 @@ GenerateOutputs NormalGenerateStream::prepareGenerateOutput(const StreamUpdateIn
     // When constrained decoding has reduced the beam_size, only output
     // effective_beam_size results instead of the full nextBatchSize().
     int output_batch_size = hasReducedBeamSize() ? effectiveBeamSize() : nextBatchSize();
+    static const bool batch_ids = [] {
+        const auto* v = std::getenv("RQ_SM120_BEAM_OUTPUT_VIEWS");
+        return v && std::strcmp(v, "1") == 0;
+    }();
+    std::vector<torch::Tensor> rows;
+    if (batch_ids && hasNumBeams() && !isStreaming() && output_batch_size > 1 && output_len > 0) {
+        generate_results.generate_outputs.reserve(output_batch_size);
+        // Each view owns a reference to the same allocation but has a private
+        // token range. Never return a view into the mutable stream token buffer.
+        rows = torch::empty({output_batch_size, 1, int64_t(output_len)}, torch::kInt32).unbind(0);
+    }
     for (int i = 0; i < output_batch_size; i++) {
 
         GenerateOutput generate_output;
         generate_output.aux_info.iter_count = iter_count_;
-        generate_output.output_ids          = torch::empty({1, (int64_t)output_len}, torch::kInt32);
+        generate_output.output_ids = rows.empty() ? torch::empty({1, int64_t(output_len)}, torch::kInt32) :
+                                                   std::move(rows[i]);
 
         // TODO(xinfei.sxf) optimize this copy : only copy last token
         complete_token_ids_->copyTokensTo(

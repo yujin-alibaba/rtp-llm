@@ -372,3 +372,34 @@ Validate against a frozen BF16 ordered reference, with verification logging
 disabled for performance windows. Keep separate load tests for different
 batching policies. A shorter host upload interval alone does not establish
 a reduction in end-to-end latency.
+
+### BF16 Beam and cache preparation experiments
+
+All switches below default to off. Set them before starting the process.
+Unset them and restart to roll back. These experiments keep the model,
+Beam sizes, logits, CUDA selection and page ownership unchanged.
+
+* `RQ_SM120_KV_LAYER_BASES=1` builds the source and destination pointer
+  table from one checked tensor base per layer. Requires the existing
+  SM120 BF16 MHA tail-copy path and its layout checks. Invalid IDs, a
+  stride mismatch, a scaled layout or an unexpected pool use the old
+  resolver. No pointer survives the call. `RQ_SM120_KV_CHECK_BASES=1`
+  exercises the candidate, checks every pointer against the original,
+  then submits the original table.
+* `RQ_SM120_BEAM_HOST_SUCCESS=1` keeps the constant Beam success mask
+  on the host for the single homogeneous constrained async path.
+  `RQ_SM120_BEAM_LAST_TOKEN=1` additionally allows reconstruction from
+  CPU parents plus the selected last token for equal, full-width rows.
+  Each option depends on `RQ_SM120_BEAM_ASYNC_IO=1`, independently of
+  the other. `RQ_SM120_BEAM_VERIFY_TOKEN=1` forces reconstruction on
+  eligible inputs and checks the entire matrix before compaction.
+* `RQ_SM120_BEAM_OUTPUT_VIEWS=1` builds non-streaming Beam output rows
+  as disjoint views of a fresh allocation. `RQ_SM120_BEAM_PACK_OUTPUT=1`
+  changes RPC packing for equal nonempty contiguous CPU int32 rows,
+  including other RPC callers matching those conditions. Uneven lengths
+  retain the normal padding path. `RQ_SM120_BEAM_VERIFY_OUTPUT=1`
+  compares the packed rows and emits the original padded result.
+
+Turn off every CHECK and VERIFY switch for timing. Verify ordered outputs
+against a fixed reference and compare at equal offered load. Only the KV
+address path is a candidate for raising the current steady throughput.

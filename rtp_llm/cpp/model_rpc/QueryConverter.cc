@@ -1,5 +1,8 @@
 #include "rtp_llm/cpp/model_rpc/QueryConverter.h"
 
+#include <algorithm>
+#include <cstdlib>
+#include <cstring>
 #include "RPCPool.h"
 #include "rtp_llm/models_py/bindings/core/Types.h"
 #include "rtp_llm/cpp/model_rpc/TensorPbConvert.h"
@@ -234,11 +237,42 @@ void QueryConverter::mergeAndPadTensorsToTensorPB(TensorPB*                     
     }
 
     const int64_t batch_size = tensors.size();
+    // Uniform token rows need neither EOS padding nor per-row slice/copy dispatch.
+    // Keep the RPC schema and the input order identical, including aux responses.
+    static const bool pack_ids = [] {
+        const auto* v = std::getenv("RQ_SM120_BEAM_PACK_OUTPUT");
+        return v && std::strcmp(v, "1") == 0;
+    }();
+    static const bool verify_ids = [] {
+        const auto* v = std::getenv("RQ_SM120_BEAM_VERIFY_OUTPUT");
+        return v && std::strcmp(v, "1") == 0;
+    }();
+    torch::Tensor packed;
+    if ((pack_ids || verify_ids) && batch_size > 1 && max_len > 0 &&
+        std::all_of(tensors.begin(), tensors.end(), [max_len](const torch::Tensor& row) {
+            return row.device().is_cpu() && row.is_contiguous() && !row.is_neg() &&
+                   row.scalar_type() == torch::kInt32 && row.size(1) == max_len;
+        })) {
+        packed = torch::empty({batch_size, 1, max_len}, tensors.front().options());
+        auto* dst = packed.data_ptr<int32_t>();
+        for (int64_t i = 0; i < batch_size; ++i) {
+            std::memcpy(dst + i * max_len, tensors[i].data_ptr<int32_t>(), max_len * sizeof(int32_t));
+        }
+        if (!verify_ids) {
+            transTensorPB(target_pb, packed);
+            return;
+        }
+    }
+
     // Create padded tensor [batch_size, 1, max_len]
     auto merged = torch::full({batch_size, 1, max_len}, pad_value, tensors[0].options());
     for (int64_t i = 0; i < batch_size; ++i) {
         int64_t src_len = tensors[i].size(1);
         merged[i][0].slice(0, 0, src_len).copy_(tensors[i][0].slice(0, 0, src_len));
+    }
+    if (packed.defined()) {
+        RTP_LLM_CHECK_WITH_INFO(torch::equal(packed, merged), "Packed RPC output mismatch");
+        RTP_LLM_LOG_INFO("RQ_OUTPUT_CHECK rows=%ld width=%ld", long(batch_size), long(max_len));
     }
     transTensorPB(target_pb, merged.contiguous());
 }
