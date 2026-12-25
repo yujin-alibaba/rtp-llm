@@ -73,8 +73,21 @@ public:
     //
     bool updateKVBlock(const std::vector<int>& block_src_batch, bool copy_last_block);
 
+    // One-step proof for a private sibling fork. The executor arms it only
+    // after validating the HND layout for the first decode of a single stream.
+    void armSiblingFork(int prefix) {
+        sibling_prefix_ = prefix;
+    }
+    int inheritedTailPrefix() const {
+        return inherited_prefix_;
+    }
+    void invalidateSiblingFork() {
+        sibling_prefix_ = inherited_prefix_ = 0;
+    }
+
     // clear block copy mapping
     void clearKVBlockUpdateMapping() {
+        invalidateSiblingFork();
         block_update_mapping_.clear();
     }
 
@@ -134,6 +147,8 @@ private:
     BatchKVCacheResourcePtr  batch_kv_cache_resource_;
     ResourceContext          resource_context_;
     std::vector<BlockIdPair> block_update_mapping_;
+    int sibling_prefix_   = 0;
+    int inherited_prefix_ = 0;
 
     bool                          need_release_resource_ = true;
     bool                          last_block_aligned_    = false;

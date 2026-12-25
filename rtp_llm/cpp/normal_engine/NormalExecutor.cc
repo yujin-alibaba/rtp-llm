@@ -3,6 +3,10 @@
 #include "rtp_llm/models_py/bindings/core/ExecOps.h"
 #include <cstdlib>
 #if USING_CUDA
+#include <string_view>
+#include <ATen/cuda/CUDAContext.h>
+#include "rtp_llm/cpp/normal_engine/BeamTailPlan.h"
+#include "rtp_llm/models_py/bindings/common/kernels/batch_copy.h"
 #include <ATen/cuda/CUDAEvent.h>
 #include <c10/cuda/CUDAGuard.h>
 #include <c10/cuda/CUDACachingAllocator.h>
@@ -19,6 +23,98 @@
 using namespace std;
 
 namespace rtp_llm {
+
+#if USING_CUDA
+namespace {
+bool enabled(const char* name) {
+    const char* value = std::getenv(name);
+    return value && std::string_view(value) == "1";
+}
+
+// Reuse the existing uniform D2D kernel for the valid part of each HND row.
+// Every destination remains private, including recycled sibling pages.
+bool tryBeamTailCopy(const KVCacheManager& manager, const torch::Tensor& mapping, const torch::Tensor& lengths,
+                     GenerateStream& stream) {
+    static const bool enabled_here = enabled("RQ_SM120_KV_TAIL_COPY") && enabled("RQ_SM120_FLASHINFER_DECODE_KV");
+    if (!enabled_here || !stream.hasNumBeams() || stream.isContextStream() || stream.isFakeStream()) {
+        return false;
+    }
+    using Plan    = BeamTailPlan;
+    const auto& c = manager.cacheConfig();
+    if (c.cache_specs.size() != 1 || !c.cache_specs[0] || c.use_mla || c.is_sparse || c.linear_group_num ||
+        c.dtype != TYPE_BF16 || c.layer_num == 0 || c.layer_num != c.layer_all_num || !c.mtp_sub_configs.empty() ||
+        c.seq_size_per_block != Plan::tokens || c.kernel_seq_size_per_block != Plan::tokens ||
+        c.kv_block_stride_bytes != Plan::page || c.kv_scale_stride_bytes != 0) {
+        return false;
+    }
+    const auto& spec = *c.cache_specs[0];
+    if (spec.type != KVCacheSpecType::MultiHeadAttention || spec.dtype != TYPE_BF16 ||
+        spec.local_head_num_kv != Plan::heads || spec.seq_size_per_block != Plan::tokens ||
+        spec.block_size_bytes() != Plan::page || !mapping.device().is_cpu() || mapping.dim() != 2 ||
+        mapping.size(1) != 2 || !mapping.is_contiguous() || mapping.scalar_type() != torch::kInt32 ||
+        !mapping.size(0) || !lengths.defined() || !lengths.device().is_cpu() ||
+        !lengths.is_contiguous() || lengths.scalar_type() != torch::kInt32) {
+        return false;
+    }
+    const auto* device = at::cuda::getCurrentDeviceProperties();
+    if (device->major != 12 || device->minor != 0) {
+        return false;
+    }
+
+    static const bool delta     = enabled("RQ_SM120_KV_DELTA");
+    static const bool long_tail = enabled("RQ_SM120_KV_LONG_TAIL");
+    static const bool audit     = enabled("RQ_SM120_KV_AUDIT");
+    const auto* lens = lengths.data_ptr<int32_t>();
+    auto& cache = stream.streamCacheResource();
+    if (delta && stream.outputTokenLen() == 1 && !cache.reuseCache() && stream.reuseLength() == 0 &&
+        lengths.numel() == mapping.size(0) + 1 && Plan::copyBytes(lens, lengths.numel(), true) &&
+        lens[0] == stream.inputLength()) {
+        cache.armSiblingFork(lens[0]);
+    }
+    const size_t offset = delta ? Plan::deltaOffset(lens, lengths.numel(), cache.inheritedTailPrefix()) : 0;
+    const size_t bytes  = offset ? Plan::row / Plan::tokens : Plan::copyBytes(lens, lengths.numel(), long_tail);
+    if (!bytes) {
+        return false;
+    }
+    const auto* ids   = mapping.data_ptr<int32_t>();
+    const auto  count = mapping.size(0) * c.layer_num;
+    auto host = torch::empty({2, count, 1}, torch::TensorOptions().dtype(torch::kInt64).pinned_memory(true));
+    auto ptrs = host.data_ptr<int64_t>();
+    for (int64_t i = 0; i < mapping.size(0); ++i) {
+        for (uint32_t layer = 0; layer < c.layer_num; ++layer) {
+            auto src = manager.convertIndexToAddr(ids[2 * i], layer);
+            auto dst = manager.convertIndexToAddr(ids[2 * i + 1], layer);
+            if (!src.kv_addr || !dst.kv_addr || src.kv_scale_addr || dst.kv_scale_addr) {
+                return false;
+            }
+            const auto j    = i * c.layer_num + layer;
+            ptrs[j]         = reinterpret_cast<int64_t>(src.kv_addr) + offset;
+            ptrs[count + j] = reinterpret_cast<int64_t>(dst.kv_addr) + offset;
+        }
+    }
+    // Expand the head offsets on device. Transfer just two addresses per
+    // page/layer. Pinned storage and temporaries follow PyTorch stream lifetimes.
+    auto bases   = host.to(torch::Device(torch::kCUDA), torch::kInt64, true);
+    auto offsets = torch::arange(0, Plan::page, Plan::row, bases.options());
+    auto rows    = bases + offsets;
+    auto src     = reinterpret_cast<const void* const*>(rows.data_ptr<int64_t>());
+    auto dst     = reinterpret_cast<void* const*>(rows.data_ptr<int64_t>() + rows.numel() / 2);
+    if (audit) {
+        RTP_LLM_LOG_INFO("RQ_KV_PLAN step=%lu pages=%ld offset=%zu bytes=%zu",
+                         stream.outputTokenLen(), long(mapping.size(0)), offset, bytes);
+    }
+    const auto config = kernels::getBatchCopyConfig(&bytes, 1);
+    kernels::invokeBatchCopy(dst, src, nullptr, rows.numel() / 2, config, at::cuda::getCurrentCUDAStream().stream());
+    static thread_local bool logged = false;
+    if (!logged && enabled("RQ_SM120_LOG_BACKEND")) {
+        RTP_LLM_LOG_INFO("RQ SM120 KV tail copy active: head_bytes=%zu, pages=%ld", bytes, long(mapping.size(0)));
+        logged = true;
+    }
+    return true;
+}
+}  // namespace
+#endif
+
 
 NormalExecutor::ModelFactory NormalExecutor::test_model_factory = nullptr;
 
@@ -166,7 +262,16 @@ absl::Status NormalExecutor::process(const std::list<GenerateStreamPtr>& streams
         // update kv cache
         if (model_input.kv_cache_update_mapping.defined()) {
             RTP_LLM_PROFILE_SCOPE("executor.kv_cache_update");
-            cache_manager_->blockBatchCopy(model_input.kv_cache_update_mapping);
+            bool copied = false;
+#if USING_CUDA
+            if (rq_dual_stream_ && streams.size() == 1 && !stream_groups.totalContextBatchSize()) {
+                copied = tryBeamTailCopy(*cache_manager_, model_input.kv_cache_update_mapping,
+                                         model_input.sequence_lengths, *streams.front());
+            }
+#endif
+            if (!copied) {
+                cache_manager_->blockBatchCopy(model_input.kv_cache_update_mapping);
+            }
         }
     }
     {
@@ -236,6 +341,13 @@ absl::Status NormalExecutor::processRqPair(const StreamGroups& groups) {
     CHECK_AND_RETURN_REF(di, batch_stream_processor_->gatherModelInput(decode));
     CHECK_AND_RETURN_REF(pi, batch_stream_processor_->gatherModelInput(prefill));
     for (const auto* in : {&di, &pi}) {
+        // Keep tail writes on main, before the ready event. The side stream
+        // must not read a recycled page until the delta is visible.
+        if (in == &di && di.kv_cache_update_mapping.defined() && groups.decodeStreams().size() == 1 &&
+            tryBeamTailCopy(*cache_manager_, di.kv_cache_update_mapping, di.sequence_lengths,
+                            *groups.decodeStreams().front())) {
+            continue;
+        }
         if (in->kv_cache_update_mapping.defined()) {
             cache_manager_->blockBatchCopy(in->kv_cache_update_mapping);
         }

@@ -1,5 +1,6 @@
 #include "rtp_llm/cpp/engine_base/stream/StreamCacheResource.h"
 #include "rtp_llm/cpp/engine_base/stream/GenerateStream.h"
+#include "rtp_llm/cpp/engine_base/stream/BeamRecyclePlan.h"
 #include "rtp_llm/cpp/utils/HashUtil.h"
 #include "rtp_llm/cpp/utils/ProfilingScope.h"
 #include "rtp_llm/cpp/cache/Types.h"
@@ -195,6 +196,7 @@ static bool applyP2PSideChannelToStream(const std::shared_ptr<FusedAsyncReadCont
 // ----------------------------- StreamCacheResource -----------------------------
 
 void StreamCacheResource::init(int batch_size) {
+    invalidateSiblingFork();
     batch_kv_cache_resource_->resetBatchSize(batch_size);
     int                         group_nums     = 1;
     int                         layer_all_num  = 0;
@@ -219,6 +221,7 @@ void StreamCacheResource::init(int batch_size) {
 }
 
 void StreamCacheResource::releaseResource() {
+    invalidateSiblingFork();
     RTP_LLM_PROFILE_FUNCTION();
     if (!resource_context_.cache_manager) {
         return;
@@ -260,6 +263,7 @@ void StreamCacheResource::releaseResource() {
 }
 
 int StreamCacheResource::tryReleaseKVBlock(size_t nums) {
+    invalidateSiblingFork();
     RTP_LLM_PROFILE_FUNCTION();
     RTP_LLM_LOG_DEBUG("stream [%ld] try release [%lu] blocks", stream_->streamId(), nums);
 
@@ -317,6 +321,7 @@ int StreamCacheResource::singleBatchNeedBlocks(int seq_len, int reserve_step) co
 
 // TODO(xinfei.sxf) 保证这个函数的原子性
 absl::Status StreamCacheResource::initKVBlock(size_t reserve_step) {
+    invalidateSiblingFork();
     RTP_LLM_PROFILE_FUNCTION();
     // Decode side: first malloc should NOT use device cache, regardless of runtime config.
     // Follow-up allocations (incrKVBlock) will respect reuseCache() && enableDeviceCache().
@@ -503,10 +508,20 @@ BatchKVCacheResource& StreamCacheResource::kvCacheMutable() {
 }
 
 void StreamCacheResource::setKVCache(const BatchKVCacheResource& kv_cache_resource) {
+    invalidateSiblingFork();
     *batch_kv_cache_resource_ = kv_cache_resource;
 }
 
 bool StreamCacheResource::updateKVBlock(const std::vector<int>& block_src_batch, bool copy_last_block) {
+    const int prefix = sibling_prefix_;
+    invalidateSiblingFork();
+    if (prefix > 0 && copy_last_block && !resource_released_ && !fake_inited_ && !reuseCache() &&
+        resource_context_.role_type == RoleType::PDFUSION && !pd_kvcache_ref_ &&
+        stream_->inputLength() == prefix && stream_->outputTokenLen() == 2 &&
+        recycleSiblingRows(*batch_kv_cache_resource_, block_src_batch, prefix, seqSizePerBlock(), block_update_mapping_)) {
+        inherited_prefix_ = prefix;
+        return true;
+    }
     return resource_context_.cache_manager->updateKVBlock(
         batch_kv_cache_resource_, block_src_batch, copy_last_block, block_update_mapping_);
 }
@@ -520,6 +535,7 @@ const CacheKeysType& StreamCacheResource::cacheKeys(int32_t batch_id) const {
 }
 
 void StreamCacheResource::fakeInitKVBlock(size_t reserved_blocks) {
+    invalidateSiblingFork();
     fake_inited_ = true;
     batch_kv_cache_resource_->resetBatchSize(stream_->maxBatchSize());
     int                         group_nums                 = 1;

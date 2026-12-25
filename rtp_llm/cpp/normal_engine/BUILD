@@ -27,6 +27,7 @@ cc_library(
         "//rtp_llm/cpp/utils:profiling_scope",
     ] + select({
         "//:using_cuda": [
+            "//rtp_llm/models_py/bindings/common/kernels:kernels_copy",
             "//rtp_llm/models_py/bindings/cuda/ops:standalone_ops",
             "//rtp_llm/cpp/cuda_graph:cuda_graph_impl",
         ],

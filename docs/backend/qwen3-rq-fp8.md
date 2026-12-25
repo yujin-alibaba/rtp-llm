@@ -306,3 +306,25 @@ backlog recovery. Use bounded traffic, check ordered outputs against
 the same single-request reference, and monitor queue growth and P99.
 Unset both experimental flags and restart to restore the original pairing
 and backlog policy.
+
+### BF16 beam tail copies on SM120
+
+These startup flags default to off. Enable only on the guarded dual-stream
+RQ path with `RQ_SM120_FLASHINFER_DECODE_KV=1`. They leave model precision
+and beam policy unchanged.
+
+* `RQ_SM120_KV_TAIL_COPY=1` copies valid tokens within each K and V head
+  of a partial HND page (64 tokens, 8 KV heads, dimension 128). The default
+  cutoff is 32 tokens. Full pages, unequal lengths, unsupported layouts
+  and multiple decode requests use the ordinary page copy.
+* `RQ_SM120_KV_LONG_TAIL=1` extends the partial copy to 33–63 valid tokens.
+* `RQ_SM120_KV_DELTA=1` allows the second decode to take an unselected
+  sibling's private tail and copy only the new token when the first fork
+  proves a common prefix. Page changes or an unverified fork retain normal
+  copying. Neither extension is armed without the tail-copy flag.
+* `RQ_SM120_KV_AUDIT=1` logs the page count and bytes per head for diagnostics.
+  Disable this for latency measurements.
+
+Rebuild dependents of StreamCacheResource together. Test both CPU plan tests
+and compare ordered HTTP results across page boundaries under load. Unset
+the flags and restart for original page allocation and copying.
