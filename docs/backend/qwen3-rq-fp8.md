@@ -339,3 +339,36 @@ and device view offsets are preserved. During CUDA stream capture, or
 if the layout check fails, the full transfer remains active. The setting
 is cached on first use. Unset it and restart to roll back. Exercise
 test_page_index_transfer in separate processes with the setting off/on.
+
+### BF16 Beam and CSR handoffs on SM120
+
+These process switches are independent and default to off. Set before
+startup. Unset and restart to roll back. The normal GPU Beam selection,
+floating point scores and search widths stay unchanged.
+
+* `RQ_SM120_CSR_HOST_STEP=1` uses the sampled CPU token column and the
+  reordered integer CSR state to resolve one transition per Beam. Only the
+  new states return to CUDA. This requires single-step CPU int32 rows,
+  all in Beam tree mode with the same CSR index and valid bounds. Other
+  layouts use the existing GPU update.
+* `RQ_SM120_CSR_CHECK_STEP=1` runs eligible host proposals against the GPU
+  path, checks exact state equality and logs the checked row count. This
+  overrides host step and is for verification only. Check actual coverage
+  in the log before interpreting a pass.
+* `RQ_SM120_CSR_ASYNC_UPLOAD=1` stages CSR initialization and reordered
+  states through PyTorch-owned pinned tensors on the current stream. Budget
+  for pinned memory and check stream ordering when integrating another
+  executor.
+* `RQ_SM120_BEAM_ASYNC_IO=1` pins single-request Beam inputs in normal
+  sampling. The homogeneous constrained CUDA path enqueues transfers on
+  the producer stream and waits once for IDs, parents and scores before
+  CPU consumption. Multi-request sampling retains its regular path.
+* `RQ_SM120_CASCADE_FAST_LAYOUT=1` compares physical page slices for
+  uniform rows within each Cascade group at every step. Last pages stay
+  private. Irregular or divergent layouts use the general planner.
+  Exercise test_py_flashinfer_mha_decode for equivalence.
+
+Validate against a frozen BF16 ordered reference, with verification logging
+disabled for performance windows. Keep separate load tests for different
+batching policies. A shorter host upload interval alone does not establish
+a reduction in end-to-end latency.

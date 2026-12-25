@@ -53,6 +53,45 @@ class TestRqCascadeLayout(unittest.TestCase):
         self.assertEqual(mask, [False] * 20 + [True] * 20 + [False])
         self.assertEqual(tails, [1, 2, 3, 4] * 20 + [9] * 20)
 
+    def test_uniform_layout_matches_generic(self):
+        import random
+        rng = random.Random(76)
+        graph = RqCascadeDecodeGraph.__new__(RqCascadeDecodeGraph)
+        for page_size in (16, 32, 64):
+            for group_size in (1, 7, 20, 50):
+                graph.group_size = group_size
+                for n in (1, 17, 100, 113):
+                    graph.rows = n
+                    for case in range(6):
+                        width = (256 // page_size) + 2
+                        rows = []
+                        for i in range(n):
+                            if i % group_size == 0:
+                                shared = rng.sample(range(2048), width)
+                            row = shared + [rng.randrange(2048)]
+                            if case == 1 and i == n // 2:
+                                row[-2] += 1
+                            if case == 2 and i == n - 1:
+                                row = []
+                            if case == 3:
+                                row = row[:2]
+                            if case == 4:
+                                row = row[:rng.randrange(width + 1)]
+                            if case == 5:
+                                row[-1] = 0
+                            rows.append(row)
+                        offsets, pages = [0], []
+                        for row in rows:
+                            pages.extend(row)
+                            offsets.append(len(pages))
+                        args = torch.tensor(offsets), torch.tensor(pages), page_size
+                        graph.fast_layout = False
+                        expected = graph._build_layout(*args)
+                        graph.fast_layout = True
+                        self.assertEqual(expected, graph._build_layout(*args))
+                        if case in (0, 5):
+                            self.assertEqual(expected, graph._uniform_layout(offsets, pages, page_size))
+
     def test_metadata_extent(self):
         graph = RqCascadeDecodeGraph.__new__(RqCascadeDecodeGraph)
         graph.rows = 2

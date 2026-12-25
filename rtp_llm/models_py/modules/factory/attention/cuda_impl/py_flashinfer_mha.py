@@ -708,6 +708,7 @@ class RqCascadeDecodeGraph:
     # FA2 query layout and plan reuse across graph replays.
     group_size = 20
     min_prefix_pages = 4
+    fast_layout = False
 
     def __init__(self, workspace, rows, max_pages):
         # Keep the policy fixed across capture, planning and graph replay.
@@ -726,6 +727,7 @@ class RqCascadeDecodeGraph:
         self.merge_mask = torch.empty(rows, dtype=torch.bool, device=workspace.device)
         self.logged_shared_prefix = False
         self.async_metadata = os.environ.get("RQ_CASCADE_ASYNC_METADATA") == "1"
+        self.fast_layout = os.environ.get("RQ_SM120_CASCADE_FAST_LAYOUT") == "1"
 
         def buffer(size):
             return torch.empty(size, dtype=torch.int32, device=workspace.device)
@@ -822,11 +824,41 @@ class RqCascadeDecodeGraph:
         self.tail_last_page_len.copy_(last, non_blocking=True)
         self.merge_mask.copy_(mask, non_blocking=True)
 
+    def _uniform_layout(self, offsets, pages, page_size):
+        # Verify the actual physical prefix of every row in each group.
+        # Never carry page IDs across steps or include the private last page.
+        if not self.rows:
+            return None
+        width = offsets[1]
+        count = width - 1
+        if (count <= 0 or count * page_size < self.min_prefix_pages * 64
+                or offsets[-1] != width * self.rows
+                or offsets != list(range(0, offsets[-1] + 1, width))):
+            return None
+        prefix, prefix_offsets = [], [0]
+        for begin in range(0, self.rows, self.group_size):
+            first = offsets[begin]
+            shared = pages[first:first + count]
+            stop = offsets[min(self.rows, begin + self.group_size)]
+            # List slices compare in native code, avoiding a Python iteration
+            # per page and per Beam in the common, rectangular case.
+            for start in range(first + width, stop, width):
+                if pages[start:start + count] != shared:
+                    return None
+            prefix.extend(shared)
+            prefix_offsets.append(len(prefix))
+        return (prefix_offsets, list(range(self.rows + 1)), prefix,
+                pages[count::width], [True] * self.rows)
+
     def _build_layout(self, indptr, indices, page_size=64):
         offsets = indptr.tolist()
         if len(offsets) != self.rows + 1 or offsets[0] != 0 or offsets[-1] > indices.numel():
             raise ValueError("Inconsistent Cascade decode page metadata")
         page_ids = indices[: offsets[-1]].tolist()
+        if self.fast_layout:
+            layout = self._uniform_layout(offsets, page_ids, page_size)
+            if layout is not None:
+                return layout
         prefix_offsets, tail_offsets = [0], [0]
         prefix_pages, tail_pages, merge_mask = [], [], []
         for begin in range(0, self.rows, self.group_size):
