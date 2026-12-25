@@ -8,6 +8,10 @@
 #include <unordered_set>
 #include "rtp_llm/cpp/utils/ProfilingScope.h"
 #include <cfloat>
+#include <cstdlib>
+#if USING_CUDA
+#include <ATen/cuda/CUDAContext.h>
+#endif
 
 using namespace std;
 
@@ -62,24 +66,47 @@ SamplerOutput Sampler::forward(const SamplerInputs& inputs) {
 
     bool variable_num_beams = inputs.batch_size != inputs.batch_size_out;
 
+    // The normal Beam dispatcher reads all three outputs on the host.
+    // For a single homogeneous request, enqueue them on the producing
+    // stream and wait once before CPU compaction, including variable widths.
+    bool async_beam = false;
+#if USING_CUDA
+    static const bool requested = [] {
+        const auto* value = std::getenv("RQ_SM120_BEAM_ASYNC_IO");
+        return value && std::strcmp(value, "1") == 0;
+    }();
+    async_beam = requested && has_num_beams && inputs.batch_size && inputs.batch_size_out &&
+                 inputs.logits_processor_states_ptr && inputs.token_ids.device().is_cpu() &&
+                 inputs.token_ids.is_pinned() && inputs.input_lengths.is_pinned() &&
+                 inputs.sequence_lengths.is_pinned() && inputs.cum_log_probs.defined() &&
+                 inputs.cum_log_probs.is_pinned() && inputs.logits.is_cuda() &&
+                 std::all_of(num_beams_in, num_beams_in + inputs.batch_size,
+                             [&](int64_t n) { return n == int64_t(inputs.batch_size); }) &&
+                 std::all_of(num_beams_out, num_beams_out + inputs.batch_size,
+                             [&](int64_t n) { return n == int64_t(inputs.batch_size_out); });
+#endif
+    const auto host_int = torch::TensorOptions().dtype(torch::kInt32).pinned_memory(async_beam);
+    const auto host_float = torch::TensorOptions().dtype(torch::kFloat32).pinned_memory(async_beam);
     // allocate output tensors
     // Keep success on CUDA to avoid a blocking D2H copy: the GPU sampling kernel writes success
     // directly, and callers that need CPU access should call .cpu() explicitly.
     auto all_success =
         torch::empty({(int64_t)inputs.batch_size}, torch::TensorOptions().dtype(torch::kBool).device(torch::kCUDA));
     auto all_beam_indices =
-        has_num_beams ? torch::empty({(int64_t)inputs.batch_size_out}, torch::kInt32) : torch::Tensor();
+        has_num_beams ? torch::empty({(int64_t)inputs.batch_size_out}, host_int) : torch::Tensor();
     // Move token_ids to CUDA once so sampleGreedy writes GPU→GPU (no blocking D2H sync).
     // Callers that need CPU access should call .cpu() explicitly.
     // Use blocking transfer: on ROCm, hipMemcpyAsync from pageable memory is truly async
     // and can cause memory access faults if a kernel reads the buffer before transfer completes.
-    auto inputs_token_ids_cuda = inputs.token_ids.to(torch::kCUDA);
-    auto all_token_ids_out     = variable_num_beams ?
+    auto inputs_token_ids_cuda = inputs.token_ids.to(torch::kCUDA, async_beam);
+    auto all_token_ids_out     = async_beam ?
+                                     torch::empty({(int64_t)inputs.batch_size_out, (int64_t)max_seq_len}, host_int) :
+                                 variable_num_beams ?
                                      torch::empty({(int64_t)inputs.batch_size_out, (int64_t)max_seq_len},
                                               torch::TensorOptions().dtype(torch::kInt32).device(torch::kCUDA)) :
                                      inputs_token_ids_cuda;
     auto all_cum_log_probs_out = variable_num_beams && inputs.cum_log_probs.defined() ?
-                                     torch::empty({(int64_t)inputs.batch_size_out}, torch::kFloat32) :
+                                     torch::empty({(int64_t)inputs.batch_size_out}, host_float) :
                                      inputs.cum_log_probs;
 
     // Track effective beam sizes per stream for constrained decoding
@@ -191,9 +218,9 @@ SamplerOutput Sampler::forward(const SamplerInputs& inputs) {
 
             auto logits_t           = logits_reshaped.to(torch::kCUDA);
             auto token_ids_in_t     = token_ids_in_reshaped.to(torch::kCUDA);
-            auto input_lengths_t    = input_lengths_reshaped.to(torch::kCUDA);
-            auto sequence_lengths_t = sequence_lengths_reshaped.to(torch::kCUDA);
-            auto cum_log_probs_in_t = cum_log_probs_in_reshaped.to(torch::kCUDA);
+            auto input_lengths_t    = input_lengths_reshaped.to(torch::kCUDA, async_beam);
+            auto sequence_lengths_t = sequence_lengths_reshaped.to(torch::kCUDA, async_beam);
+            auto cum_log_probs_in_t = cum_log_probs_in_reshaped.to(torch::kCUDA, async_beam);
 
             // PRE-Stage-C correction: rewrite logits_t to full-vocab log_softmax.
             //   allowed positions: z - LSE_full      (true log p(token | context))
@@ -224,11 +251,16 @@ SamplerOutput Sampler::forward(const SamplerInputs& inputs) {
                     cum_log_probs_out.reshape({(int64_t)beam_batch_size, (int64_t)cur_num_beams_out}) :
                     torch::Tensor();
             
-            token_ids_out_reshaped.copy_(output.token_ids);
+            token_ids_out_reshaped.copy_(output.token_ids, async_beam);
             if (cum_log_probs_out_reshaped.defined()) {
-                cum_log_probs_out_reshaped.copy_(output.cum_log_probs);
+                cum_log_probs_out_reshaped.copy_(output.cum_log_probs, async_beam);
             }
-            beam_indices.reshape({(int64_t)beam_batch_size, (int64_t)cur_num_beams_out}).copy_(output.beam_indices);
+            beam_indices.reshape({(int64_t)beam_batch_size, (int64_t)cur_num_beams_out}).copy_(output.beam_indices, async_beam);
+#if USING_CUDA
+            if (async_beam) {
+                at::cuda::getCurrentCUDAStream().synchronize();
+            }
+#endif
 
             // No post-hoc delta correction: cum_log_probs returned from the kernel
             // is already unbiased thanks to the PRE-Stage-C logits rewrite above.
