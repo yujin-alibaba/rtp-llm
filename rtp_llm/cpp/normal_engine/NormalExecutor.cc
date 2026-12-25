@@ -252,35 +252,6 @@ absl::Status NormalExecutor::processRqPair(const StreamGroups& groups) {
     auto po = model_->forward(pi);
     if (trace) p1.record(main);
     const auto middle = autil::TimeUtility::currentTimeInMicroSeconds();
-    GptModelOutputs dout;
-    try {
-        c10::cuda::CUDAStreamGuard guard(side);
-        ready.block(side);
-        if (trace) d0.record(side);
-        dout = model_->forward(di);
-        if (trace) d1.record(side);
-        done.record(side);
-    } catch (...) {
-        side.synchronize();
-        throw;
-    }
-    done.block(main);
-    // The sampler consumes decode tensors on main after the event. Prevent
-    // the allocator from recycling them early on their allocation stream.
-    auto retain = [&](const torch::Tensor& x) {
-        if (x.defined() && x.is_cuda()) {
-            c10::cuda::CUDACachingAllocator::recordStream(x.storage().data_ptr(), main);
-        }
-    };
-    retain(dout.logits);
-    retain(dout.hidden_states);
-    retain(dout.all_hidden_states);
-    retain(dout.all_logits);
-    retain(dout.softmax_result);
-    for (const auto& t : dout.moe_gating) retain(t);
-    const auto end = autil::TimeUtility::currentTimeInMicroSeconds();
-    RTP_LLM_LOG_INFO("csr_timing[stage=prefill] start_abs_us=%ld, forward_us=%ld, ctx_batch=%zu, gen_batch=%zu",
-                     start, middle - start, prefill.totalContextBatchSize(), decode.totalDecodeBatchSize());
     auto finish = [&](const StreamGroups& batch, const GptModelInputs& input,
                       GptModelOutputs& output, int64_t forward_us) -> absl::Status {
         RtpLLMExecutorMetricsCollector c;
@@ -292,13 +263,60 @@ absl::Status NormalExecutor::processRqPair(const StreamGroups& groups) {
         reportMetrics(batch, c, tps);
         return status;
     };
-    auto status = finish(decode, di, dout, end - middle);
+    // Only final-step Beam outputs with no optional device payload may be
+    // dispatched on the producing stream. Keep Prefill on its graph owner.
+    static const bool early_requested = [] {
+        const auto* flag = std::getenv("RQ_SM120_DUAL_EARLY_FINISH");
+        return flag && std::string(flag) == "1";
+    }();
+    const auto active = groups.decodeStreams().front();
+    const bool early = early_requested && !active->returnLogits() && !active->calculateSoftmaxProbs() &&
+                       !active->calculateLoss() && !active->needReturnHiddenStates() &&
+                       !active->generateConfig()->return_hidden_states && !decode.needReturnAllProbs();
+    absl::Status status;
+    GptModelOutputs dout;
+    try {
+        c10::cuda::CUDAStreamGuard guard(side);
+        ready.block(side);
+        if (trace) d0.record(side);
+        dout = model_->forward(di);
+        if (trace) d1.record(side);
+        if (early) {
+            // Sampling and host copies consume Decode on its own stream.
+            // Join before the next sampler call and before reusing any buffers.
+            status = finish(decode, di, dout, autil::TimeUtility::currentTimeInMicroSeconds() - middle);
+        }
+        done.record(side);
+    } catch (...) {
+        side.synchronize();
+        throw;
+    }
+    done.block(main);
+    if (!early) {
+        // The sampler consumes decode tensors on main after the event. Prevent
+        // the allocator from recycling them early on their allocation stream.
+        auto retain = [&](const torch::Tensor& x) {
+            if (x.defined() && x.is_cuda()) {
+                c10::cuda::CUDACachingAllocator::recordStream(x.storage().data_ptr(), main);
+            }
+        };
+        retain(dout.logits);
+        retain(dout.hidden_states);
+        retain(dout.all_hidden_states);
+        retain(dout.all_logits);
+        retain(dout.softmax_result);
+        for (const auto& t : dout.moe_gating) retain(t);
+    }
+    const auto end = autil::TimeUtility::currentTimeInMicroSeconds();
+    RTP_LLM_LOG_INFO("csr_timing[stage=prefill] start_abs_us=%ld, forward_us=%ld, ctx_batch=%zu, gen_batch=%zu",
+                     start, middle - start, prefill.totalContextBatchSize(), decode.totalDecodeBatchSize());
+    if (!early) status = finish(decode, di, dout, end - middle);
     if (status.ok()) status = finish(prefill, pi, po, middle - start);
     if (trace) {
         p1.synchronize();
         d1.synchronize();
-        RTP_LLM_LOG_INFO("RQ_DUAL_TIMING p_end=%.4f d_begin=%.4f d_end=%.4f",
-                         p0.elapsed_time(p1), p0.elapsed_time(d0), p0.elapsed_time(d1));
+        RTP_LLM_LOG_INFO("RQ_DUAL_TIMING early=%d p_end=%.4f d_begin=%.4f d_end=%.4f",
+                         int(early), p0.elapsed_time(p1), p0.elapsed_time(d0), p0.elapsed_time(d1));
     }
     model_->releaseBuffers();
     return status;

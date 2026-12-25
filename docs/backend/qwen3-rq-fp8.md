@@ -274,3 +274,18 @@ option adds synchronization and should stay off in capacity tests.
 Measure tail latency, admission delay, and output agreement at fixed
 arrival rates. A higher pairing fraction alone does not imply higher
 sustainable throughput.
+
+### BF16 last-step sampling on the Decode stream
+
+`RQ_SM120_DUAL_EARLY_FINISH=1` is an independent experiment inside
+`RQ_SM120_DUAL_STREAM=1`. Both default to off. For an eligible final Decode
+the executor keeps the sampler and dispatch on the stream that produced
+its logits. Prefill retains its original CUDA Graph stream. Decode does
+not wait for the new Prefill to finish before copying results to the host.
+The main stream waits on the completion event before using the sampler
+again or releasing shared resources. Requests for logits, loss, hidden
+states, softmax probabilities or all probabilities keep the original join.
+This changes scheduling only. It does not change precision or the CSR
+normalization. The trace field `early=1` identifies the path in a separate
+diagnostic run. Compare all ordered candidates against a frozen reference.
+The default backlog policy can still change the Prefill batch shape.
