@@ -289,3 +289,20 @@ This changes scheduling only. It does not change precision or the CSR
 normalization. The trace field `early=1` identifies the path in a separate
 diagnostic run. Compare all ordered candidates against a frozen reference.
 The default backlog policy can still change the Prefill batch shape.
+
+### Opt-in single-request Prefill for Beam replay
+
+With the same SM120 dual-stream prerequisites, set
+`RQ_SM120_DUAL_SINGLE_PREFILL=1` to keep eligible non-streaming Beam
+requests out of multi-request Prefill batches. This flag is independent
+of early finish and defaults to off. With a backlog, only the FIFO head
+may overlap the last Decode step. Without a partner there is no extra
+wait. Forced batches do not opt in. Test this mode with the FIFO scheduler
+test process launched once with the flag unset and once with it set to 1.
+
+This fixes one source of shape variation. It cannot guarantee equality
+across all workloads or kernels. Losing larger Prefill batches can slow
+backlog recovery. Use bounded traffic, check ordered outputs against
+the same single-request reference, and monitor queue growth and P99.
+Unset both experimental flags and restart to restore the original pairing
+and backlog policy.

@@ -1,4 +1,6 @@
+#include <cstdlib>
 #include <memory>
+#include <string>
 #include "torch/all.h"
 #include "gmock/gmock-actions.h"
 #include "gmock/gmock-function-mocker.h"
@@ -816,10 +818,13 @@ TEST_F(FIFOSchedulerTest, rqDualStreamOnlyPairsReadyHeadWithLastDecode) {
         query->generate_config->max_new_tokens = 3;
         return make_shared<NormalGenerateStream>(query, model, runtime, resource, nullptr);
     };
+    // Run in separate processes with RQ_SM120_DUAL_SINGLE_PREFILL unset and set to 1.
+    const char* flag = std::getenv("RQ_SM120_DUAL_SINGLE_PREFILL");
+    const bool single = flag && std::string(flag) == "1";
     for (int scenario = 0; scenario < 3; ++scenario) {
         const bool enabled = scenario != 0;
         const bool backlog = scenario == 2;
-        const bool paired  = enabled && !backlog;
+        const bool paired  = enabled && (!backlog || single);
         FIFOScheduler scheduler(runtime, model, PDSepConfig{}, ParallelismConfig{}, ModelSpecificConfig{}, cache);
         if (enabled) {
             scheduler.enableRqDualStream();
@@ -848,6 +853,20 @@ TEST_F(FIFOSchedulerTest, rqDualStreamOnlyPairsReadyHeadWithLastDecode) {
         ASSERT_EQ(last.value().front(), active);
         ASSERT_EQ(last.value().back(), paired ? head : active);
         ASSERT_EQ(scheduler.waitingStreamsSize(), (backlog ? 2 : 1) - int(paired));
+        ASSERT_TRUE(scheduler.stop().ok());
+    }
+    for (bool dual : {false, true}) {
+        FIFOScheduler scheduler(runtime, model, PDSepConfig{}, ParallelismConfig{}, ModelSpecificConfig{}, cache);
+        if (dual) scheduler.enableRqDualStream();
+        auto head = make_stream();
+        auto next = make_stream();
+        ASSERT_TRUE(scheduler.enqueue(head).ok());
+        ASSERT_TRUE(scheduler.enqueue(next).ok());
+        auto result = scheduler.schedule();
+        ASSERT_TRUE(result.ok());
+        ASSERT_EQ(result.value().front(), head);
+        ASSERT_EQ(result.value().size(), dual && single ? 1 : 2);
+        ASSERT_EQ(scheduler.waitingStreamsSize(), dual && single ? 1 : 0);
         ASSERT_TRUE(scheduler.stop().ok());
     }
 }
