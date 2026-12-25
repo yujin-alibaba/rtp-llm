@@ -20,6 +20,8 @@
 #endif
 
 #include <algorithm>
+#include <cstdlib>
+#include <cstring>
 #include <vector>
 #include <future>
 
@@ -27,6 +29,68 @@
 #include "autil/TimeUtility.h"
 
 namespace rtp_llm {
+
+namespace {
+bool csrOption(const char* key) {
+    const auto* value = std::getenv(key);
+    return value && std::strcmp(value, "1") == 0;
+}
+
+// The originating CPU vectors can go out of scope immediately. Stage through
+// PyTorch-owned pinned memory to keep asynchronous copies alive on this stream.
+torch::Tensor uploadCsr(const torch::Tensor& cpu) {
+    static const bool async = csrOption("RQ_SM120_CSR_ASYNC_UPLOAD");
+    if (async && cpu.numel() > 0) {
+        return cpu.pin_memory().to(torch::Device(torch::kCUDA), cpu.scalar_type(), true);
+    }
+    return cpu.to(torch::kCUDA);
+}
+
+// NormalOutputDispatcher already has full token rows on the host. Read just
+// the new column. Reject unsupported rows before modifying any stream state.
+torch::Tensor hostBeamStates(const std::vector<StreamTreeInfo>& rows, const torch::Tensor& tokens) {
+    if (rows.empty() || !tokens.device().is_cpu() || tokens.scalar_type() != torch::kInt32 ||
+        tokens.layout() != torch::kStrided || !rows.front().csr_index) {
+        return {};
+    }
+    const auto& csr = *rows.front().csr_index;
+    auto states = torch::empty({static_cast<int64_t>(rows.size())},
+                               torch::TensorOptions().dtype(torch::kInt32).device(torch::kCPU).pinned_memory(true));
+    auto* out = states.data_ptr<int32_t>();
+    const auto* src = tokens.data_ptr<int32_t>();
+    for (size_t i = 0; i < rows.size(); ++i) {
+        const auto& r = rows[i];
+        const int64_t col = int64_t(r.input_length) + r.current_output_length;
+        if (!r.in_tree_mode || !r.is_beam_search || r.csr_index.get() != &csr || col < 0 || col >= tokens.size(1)) {
+            return {};
+        }
+        const int token = src[int64_t(i) * tokens.stride(0) + col * tokens.stride(1)];
+        const int state = r.current_state;
+        if (token < 0 || token >= csr.vocab_size || state < 0 || size_t(state) + 1 >= csr.indptr.size()) {
+            return {};
+        }
+        // Match csr_update_states_kernel: root maps token -> token + 1;
+        // the first matching edge wins, and absent/terminal edges reset to 0.
+        if (state == 0) {
+            out[i] = token + 1;
+        } else {
+            const int begin = csr.indptr[state], end = csr.indptr[state + 1];
+            if (begin < 0 || end < begin || size_t(end) > csr.packed_csr_tokens.size() ||
+                size_t(end) > csr.packed_csr_states.size()) {
+                return {};
+            }
+            out[i] = 0;
+            for (int k = begin; k < end; ++k) {
+                if (csr.packed_csr_tokens[k] == token) {
+                    out[i] = csr.packed_csr_states[k];
+                    break;
+                }
+            }
+        }
+    }
+    return states;
+}
+}  // namespace
 
 // =============================================================================
 // 全局共享线程池：用于 CSR CPU 构建，避免每个请求新建 OS 线程。
@@ -125,6 +189,22 @@ void TreeLogitsProcessorCSR::updateStatus(const torch::Tensor& new_tokens, int32
     const int max_col    = static_cast<int>(new_tokens.size(1));
     const int batch_size = static_cast<int>(size());
 
+    static const bool host_path = csrOption("RQ_SM120_CSR_HOST_STEP");
+    static const bool check     = csrOption("RQ_SM120_CSR_CHECK_STEP");
+    torch::Tensor proposed;
+    if ((host_path || check) && num_new_tokens == 1) {
+        proposed = hostBeamStates(tree_infos_, new_tokens);
+        if (proposed.defined() && host_path && !check) {
+            d_states_batch_ = proposed.to(torch::Device(torch::kCUDA), torch::kInt32, true);
+            const auto* states = proposed.data_ptr<int32_t>();
+            for (int i = 0; i < batch_size; ++i) {
+                tree_infos_[i].current_state = states[i];
+                ++tree_infos_[i].current_output_length;
+            }
+            return;
+        }
+    }
+
     // 上游 NormalOutputDispatcher 将 sampler_output.token_ids `.cpu()` 取回主机以避免 sampling 期 D2H sync，
     // 但本处 csr_gather_tokens_kernel 要求 device pointer；若不在 CUDA 上直接拿 data_ptr 会拿到 host
     // 虚拟地址，GPU 访问会触发 invalid page / illegal memory access。这里做一次 H2D
@@ -215,6 +295,10 @@ void TreeLogitsProcessorCSR::updateStatus(const torch::Tensor& new_tokens, int32
         // updateMultiSeqStatus() 也依赖 CPU 侧 current_state 进行重排。
         auto         updated_cpu_t = d_states_batch_.cpu();
         const auto*  updated_cpu   = updated_cpu_t.data_ptr<int32_t>();
+        if (proposed.defined() && check) {
+            RTP_LLM_CHECK_WITH_INFO(torch::equal(proposed, updated_cpu_t), "CSR host/device state mismatch");
+            RTP_LLM_LOG_INFO("RQ_CSR_STEP_CHECK rows=%d", batch_size);
+        }
         
         for (int i = 0; i < batch_size; ++i) {
             if (!tree_infos_[i].in_tree_mode) {
@@ -257,7 +341,7 @@ void TreeLogitsProcessorCSR::updateMultiSeqStatus(const std::vector<int>& src_ba
         auto cpu_tensor = torch::from_blob(new_states_cpu.data(),
                                            {static_cast<int64_t>(new_states_cpu.size())},
                                            torch::kInt32);
-        d_states_batch_ = cpu_tensor.to(torch::kCUDA);
+        d_states_batch_ = uploadCsr(cpu_tensor);
     }
 
     // d_sampled_tokens_ / d_col_offsets_ 在下次 updateStatus 时会自动检查并重新分配
@@ -297,21 +381,21 @@ void TreeLogitsProcessorCSR::ensureInitialized() {
     {
         auto& v = csr_index->indptr;
         auto cpu_tensor = torch::from_blob(v.data(), {static_cast<int64_t>(v.size())}, torch::kInt32);
-        d_indptr = cpu_tensor.to(torch::kCUDA);
+        d_indptr = uploadCsr(cpu_tensor);
     }
 
     torch::Tensor d_packed_csr_tokens;
     {
         auto& v = csr_index->packed_csr_tokens;
         auto cpu_tensor = torch::from_blob(v.data(), {static_cast<int64_t>(v.size())}, torch::kInt32);
-        d_packed_csr_tokens = cpu_tensor.to(torch::kCUDA);
+        d_packed_csr_tokens = uploadCsr(cpu_tensor);
     }
 
     torch::Tensor d_packed_csr_states;
     {
         auto& v = csr_index->packed_csr_states;
         auto cpu_tensor = torch::from_blob(v.data(), {static_cast<int64_t>(v.size())}, torch::kInt32);
-        d_packed_csr_states = cpu_tensor.to(torch::kCUDA);
+        d_packed_csr_states = uploadCsr(cpu_tensor);
     }
 
     torch::Tensor d_start_mask;
@@ -321,7 +405,7 @@ void TreeLogitsProcessorCSR::ensureInitialized() {
             sm_u8[i] = csr_index->start_mask[i] ? 1u : 0u;
         }
         auto cpu_tensor = torch::from_blob(sm_u8.data(), {static_cast<int64_t>(sm_u8.size())}, torch::kUInt8);
-        d_start_mask = cpu_tensor.to(torch::kCUDA);
+        d_start_mask = uploadCsr(cpu_tensor);
     }
 
     // --- 为每个 beam 创建 StreamTreeInfo ---
