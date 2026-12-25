@@ -328,3 +328,14 @@ and beam policy unchanged.
 Rebuild dependents of StreamCacheResource together. Test both CPU plan tests
 and compare ordered HTTP results across page boundaries under load. Unset
 the flags and restart for original page allocation and copying.
+
+### Live page indices in attention metadata
+
+`RQ_SM120_KV_TRIM_H2D=1` is an independent, process-wide experiment for
+FlashInfer packed attention parameters. It is off by default. When at
+least 64 KiB of the page-index capacity is unused, two asynchronous
+transfers on the original stream skip that unused region. Other metadata
+and device view offsets are preserved. During CUDA stream capture, or
+if the layout check fails, the full transfer remains active. The setting
+is cached on first use. Unset it and restart to roll back. Exercise
+test_page_index_transfer in separate processes with the setting off/on.

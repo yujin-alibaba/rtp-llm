@@ -4,6 +4,8 @@
 #include "rtp_llm/cpp/utils/Logger.h"
 #include "rtp_llm/models_py/bindings/common/Torch_ext.h"
 #include <cstdint>
+#include <cstdlib>
+#include <cstring>
 #include <algorithm>
 #include <numeric>
 #include <cuda_runtime.h>
@@ -352,10 +354,28 @@ void FlashInferMlaAttnParams::refreshBuffer(
     // Get current CUDA stream
     cudaStream_t stream = GET_CURRENT_STREAM();
 
-    // Single async copy from HOST to DEVICE for the entire buffer
-    // Since all tensors are in continuous memory, we can copy the entire buffer at once
-    size_t total_bytes = buf_h.numel() * sizeof(int32_t);
-    cudaMemcpyAsync(buf_d.data_ptr(), buf_h.data_ptr(), total_bytes, cudaMemcpyHostToDevice, stream);
+    // page_indice reserves at least 1M int32s. Only its live prefix is
+    // exposed to attention. Keep addresses, capacity and all other fields
+    // fixed. Capturing a variable-size copy would freeze the wrong extent.
+    static const bool trim = [] {
+        const char* v = std::getenv("RQ_SM120_KV_TRIM_H2D");
+        return v && std::strcmp(v, "1") == 0;
+    }();
+    const int64_t begin = page_indice_h.storage_offset();
+    const int64_t end   = reuse_cache_page_indice_h.storage_offset();
+    const int64_t live  = begin + page_num;
+    cudaStreamCaptureStatus capture = cudaStreamCaptureStatusNone;
+    if (trim && page_num >= 0 && begin == page_indice_d.storage_offset() &&
+        end == reuse_cache_page_indice_d.storage_offset() && end <= buf_h.numel() &&
+        buf_h.numel() == buf_d.numel() && end - live >= 16384 &&
+        cudaStreamIsCapturing(stream, &capture) == cudaSuccess && capture == cudaStreamCaptureStatusNone) {
+        auto* dst = buf_d.data_ptr<int32_t>();
+        auto* src = buf_h.data_ptr<int32_t>();
+        cudaMemcpyAsync(dst, src, live * sizeof(int32_t), cudaMemcpyHostToDevice, stream);
+        cudaMemcpyAsync(dst + end, src + end, (buf_h.numel() - end) * sizeof(int32_t), cudaMemcpyHostToDevice, stream);
+    } else {
+        cudaMemcpyAsync(buf_d.data_ptr(), buf_h.data_ptr(), buf_h.numel() * sizeof(int32_t), cudaMemcpyHostToDevice, stream);
+    }
 
     // Update tensor shapes (without reallocating memory)
     // Use vector<int64_t> which can be implicitly converted to c10::IntArrayRef
