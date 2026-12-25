@@ -88,10 +88,15 @@ SamplerOutput Sampler::forward(const SamplerInputs& inputs) {
     const auto host_int = torch::TensorOptions().dtype(torch::kInt32).pinned_memory(async_beam);
     const auto host_float = torch::TensorOptions().dtype(torch::kFloat32).pinned_memory(async_beam);
     // allocate output tensors
-    // Keep success on CUDA to avoid a blocking D2H copy: the GPU sampling kernel writes success
-    // directly, and callers that need CPU access should call .cpu() explicitly.
+    // The homogeneous Beam branch fills success on the host after GPU selection.
+    // Greedy and mixed batches still require a device destination.
+    static const bool host_success = [] {
+        const auto* v = std::getenv("RQ_SM120_BEAM_HOST_SUCCESS");
+        return v && std::strcmp(v, "1") == 0;
+    }();
+    const auto success_device = (async_beam && host_success) ? torch::kCPU : torch::kCUDA;
     auto all_success =
-        torch::empty({(int64_t)inputs.batch_size}, torch::TensorOptions().dtype(torch::kBool).device(torch::kCUDA));
+        torch::empty({(int64_t)inputs.batch_size}, torch::TensorOptions().dtype(torch::kBool).device(success_device));
     auto all_beam_indices =
         has_num_beams ? torch::empty({(int64_t)inputs.batch_size_out}, host_int) : torch::Tensor();
     // Move token_ids to CUDA once so sampleGreedy writes GPU→GPU (no blocking D2H sync).
@@ -251,7 +256,32 @@ SamplerOutput Sampler::forward(const SamplerInputs& inputs) {
                     cum_log_probs_out.reshape({(int64_t)beam_batch_size, (int64_t)cur_num_beams_out}) :
                     torch::Tensor();
             
-            token_ids_out_reshaped.copy_(output.token_ids, async_beam);
+            // populateTokenIds copies the selected parent row and appends one token.
+            // In a single equal-length Beam group we already have every parent on CPU.
+            static const bool compact = [] {
+                const auto* v = std::getenv("RQ_SM120_BEAM_LAST_TOKEN");
+                return v && std::strcmp(v, "1") == 0;
+            }();
+            static const bool verify = [] {
+                const auto* v = std::getenv("RQ_SM120_BEAM_VERIFY_TOKEN");
+                return v && std::strcmp(v, "1") == 0;
+            }();
+            bool append = async_beam && (compact || verify) && beam_batch_size == 1 && max_seq_len_val > 1 &&
+                          inputs.token_ids.is_contiguous() && inputs.token_ids.scalar_type() == torch::kInt32 &&
+                          sequence_lengths.device().is_cpu() && sequence_lengths.is_contiguous() &&
+                          sequence_lengths.scalar_type() == torch::kInt32;
+            if (append) {
+                const auto* lengths = sequence_lengths.data_ptr<int32_t>();
+                append = std::all_of(lengths, lengths + batch_size_in,
+                                     [&](int32_t n) { return n == int64_t(max_seq_len_val - 1); });
+            }
+            torch::Tensor last;
+            if (append) {
+                last = torch::empty({int64_t(batch_size_out)}, host_int);
+                last.copy_(output.token_ids.select(2, max_seq_len_val - 1).reshape({-1}).contiguous(), true);
+            } else {
+                token_ids_out_reshaped.copy_(output.token_ids, async_beam);
+            }
             if (cum_log_probs_out_reshaped.defined()) {
                 cum_log_probs_out_reshaped.copy_(output.cum_log_probs, async_beam);
             }
@@ -261,6 +291,24 @@ SamplerOutput Sampler::forward(const SamplerInputs& inputs) {
                 at::cuda::getCurrentCUDAStream().synchronize();
             }
 #endif
+
+            if (append) {
+                const auto* parents = beam_indices.data_ptr<int32_t>();
+                const auto* src     = inputs.token_ids.data_ptr<int32_t>();
+                const auto* tail    = last.data_ptr<int32_t>();
+                auto* dst           = token_ids_out.data_ptr<int32_t>();
+                for (size_t i = 0; i < batch_size_out; ++i) {
+                    RTP_LLM_CHECK(parents[i] >= 0 && size_t(parents[i]) < batch_size_in);
+                    auto* row = dst + i * max_seq_len_val;
+                    std::memcpy(row, src + parents[i] * max_seq_len_val, (max_seq_len_val - 1) * sizeof(int32_t));
+                    row[max_seq_len_val - 1] = tail[i];
+                }
+                if (verify) {
+                    RTP_LLM_CHECK_WITH_INFO(torch::equal(token_ids_out_reshaped, output.token_ids.cpu()),
+                                            "Beam token reconstruction mismatch");
+                    RTP_LLM_LOG_INFO("RQ_TOKEN_CHECK rows=%zu width=%zu", size_t(batch_size_out), max_seq_len_val);
+                }
+            }
 
             // No post-hoc delta correction: cum_log_probs returned from the kernel
             // is already unbiased thanks to the PRE-Stage-C logits rewrite above.
