@@ -52,6 +52,10 @@ from rtp_llm.server.server_args.role_group_args import init_role_group_args
 from rtp_llm.server.server_args.rpc_discovery_group_args import (
     init_rpc_discovery_group_args,
 )
+from rtp_llm.server.server_args.rq_sm120_preset import (
+    apply_rq_sm120_preset,
+    validate_rq_sm120_args,
+)
 from rtp_llm.server.server_args.scheduler_group_args import init_scheduler_group_args
 from rtp_llm.server.server_args.server_group_args import init_server_group_args
 from rtp_llm.server.server_args.speculative_decoding_group_args import (
@@ -482,6 +486,7 @@ def init_all_group_args(
 
 
 def setup_args() -> PyEnvConfigs:
+    rq_bf16 = apply_rq_sm120_preset(os.environ)
     parser = EnvArgumentParser(description="RTP LLM")
 
     # 先创建配置对象
@@ -495,5 +500,7 @@ def setup_args() -> PyEnvConfigs:
 
     # 解析参数（会自动应用所有配置绑定）
     parsed_args = parser.parse_args()
+    if rq_bf16:
+        validate_rq_sm120_args(parsed_args)
 
     return py_env_configs

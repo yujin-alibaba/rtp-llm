@@ -466,3 +466,37 @@ GPU memory both after capture and at load, then compare ordered SID lists
 under uniform traffic. For rollback unset the compact switch and restart
 with enough free memory for the original buffers, or retain fewer exact
 widths with eager fallback. Keep the exact-row guard enabled.
+
+### Single-switch BF16 server preset
+
+Author 杨浩 · 2026-12-28
+
+For a dedicated single-GPU SM120 Qwen3 RQ BF16 server with FlashInfer
+0.6.6 and 64-token pages, set this in a fresh process before start_server:
+
+```bash
+export RQ_SM120_BF16_PRESET=1
+```
+
+The server argument setup expands the defaults before workers start.
+This combines BF16 phase plans, direct QKV and Prefill graphs (capacity
+10), exact-width Decode graphs with live plan refresh and compact
+workspaces, zero-wait dual stream scheduling, KV tail and delta copies,
+trimmed transfers, CSR host step and asynchronous upload, Beam async I/O
+and batched response decoding. The activation scale is required by the
+phase parser and unused for BF16. No weight conversion is requested.
+
+Keep model and memory settings, 64-token pages, batch limits and request
+Beam settings in the deployment. Use a clean environment for the preset.
+Explicit options win, including an existing DECODE_CAPTURE_CONFIG or
+ENABLE_CUDA_GRAPH=0. Remove stale settings to use all 103 widths.
+For an ablation, set RQ_SM120_DUAL_STREAM=0 or
+RQ_SM120_COMPACT_DECODE_WORKSPACE=0 independently. Disabling compaction
+can require substantial extra GPU memory. Conflicting plans, Cascade,
+XQA, TRT Prefill and disabling the exact-width KV or live refresh
+guards are rejected. See server/server_args/rq_sm120_preset.py for
+the complete defaults. Direct library users still set individual flags.
+
+Verify the enabled preset, overrides and RQ_COMPACT_DECODE capture
+messages in the startup logs. To roll back, restart with the original
+environment and the preset unset. No defaults change without opt-in.

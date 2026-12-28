@@ -8,3 +8,9 @@ py_test(
     ],
     exec_properties = {'gpu':'H20'},
 )
+
+py_test(
+    name = "rq_sm120_preset_test",
+    srcs = ["rq_sm120_preset_test.py"],
+    deps = ["//rtp_llm/server:server"],
+)
