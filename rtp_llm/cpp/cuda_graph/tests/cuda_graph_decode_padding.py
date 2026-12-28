@@ -2,6 +2,7 @@ import logging
 import os
 import unittest
 from typing import List
+from unittest.mock import patch
 
 import torch
 
@@ -201,6 +202,23 @@ class TestCudaGraphDecodePadding(unittest.TestCase):
         assert (
             pass_ratio >= 0.999
         ), f"Only {pass_ratio*100:.2f}% elements pass, expected >= 99.9%"
+
+    def test_split_kv_requires_exact_rows(self):
+        def can_run(bs):
+            return self.op.canRun(
+                self.build_inputs(bs, self.max_seq_len, self.kernel_tokens_per_block)
+            )
+
+        # 3 and 4 are absent from the capture grid. Check both transitions
+        # so a miss cannot reuse a preceding full graph.
+        for flag in ("0", "1"):
+            with patch.dict(os.environ, RQ_SM120_FLASHINFER_DECODE_KV=flag):
+                for bs in (5, 3, 4, 2, 5, 3):
+                    with self.subTest(flag=flag, bs=bs):
+                        self.assertEqual(
+                            can_run(bs),
+                            flag == "0" or bs in self.decode_capture_batch_sizes,
+                        )
 
     def test_batch_decode(self):
         batch_range = [

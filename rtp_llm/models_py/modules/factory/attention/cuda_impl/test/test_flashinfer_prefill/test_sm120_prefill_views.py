@@ -2,12 +2,76 @@
 
 import unittest
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import torch
 from rtp_llm.models_py.modules.factory.attention.cuda_impl import (
     py_flashinfer_mha as mha,
 )
+
+
+class TestSm120DecodePlan(unittest.TestCase):
+    def test_graph_scratch_bounds(self):
+        # Synthetic scheduler offsets in bytes. Even without a split, the
+        # wrapper requires valid storage. The shape is not a live KV length.
+        info = [64, 0, 64 * 16 * 128 * 4, 0, 256, 512, 800, 784, 1, 1]
+        size = mha._rq_decode_workspace_bytes
+        self.assertEqual(size("0.6.6", info, 16, 128), (528384, 4096))
+        self.assertEqual(size("0.6.6", iter(info), 16, 128), (528384, 4096))
+        self.assertEqual(size("0.6.6", info[:-1] + [0], 16, 128), (4096, 4096))
+        info[6] = 4095
+        self.assertEqual(size("0.6.6", info, 16, 128)[1], 8192)
+        for invalid in (None, info[:-1], info + [0], info[:-2] + [0, 1],
+                        info[:-1] + [2], [-1] + info[1:], [0] + info[1:]):
+            self.assertIsNone(size("0.6.6", invalid, 16, 128))
+        self.assertIsNone(size("unverified", info, 16, 128))
+        self.assertIsNone(size("0.6.6", info, 16, 64))
+
+    def test_compact_storage_never_enters_full_size_pool(self):
+        release = mha.PyFlashinferDecodeAttnOp.__del__
+        with patch.object(mha, "release_py_flashinfer_workspace_buffer") as put:
+            buf = object()
+            release(SimpleNamespace(_rq_compact=True, g_workspace_buffer=buf))
+            release(SimpleNamespace(_rq_compact=False))
+            put.assert_not_called()
+            release(SimpleNamespace(_rq_compact=False, g_workspace_buffer=buf))
+            put.assert_called_once_with(buf)
+
+    def test_refresh_only_when_required(self):
+        params = SimpleNamespace(
+            decode_page_indptr_h=object(),
+            page_indice_d=object(),
+            paged_kv_last_page_len_h=object(),
+        )
+        for info, refresh in (
+            ([0] * 8 + [1, 0], False),
+            ([0] * 8 + [1, 1], True),
+            (None, True),
+            ([0] * 9, True),
+        ):
+            wrapper = SimpleNamespace(_plan_info=info, plan=Mock())
+            op = SimpleNamespace(
+                decode_wrapper=wrapper,
+                fmha_params=params,
+                local_head_num=16,
+                local_kv_head_num=8,
+                head_dim_qk=128,
+                seq_size_per_block=64,
+            )
+            with self.subTest(info=info):
+                mha.PyFlashinferDecodeAttnOp._refresh_partitioned_decode(op)
+                if refresh:
+                    wrapper.plan.assert_called_once_with(
+                        params.decode_page_indptr_h,
+                        params.page_indice_d,
+                        params.paged_kv_last_page_len_h,
+                        16, 8, 128, 64,
+                        q_data_type=torch.bfloat16,
+                        kv_data_type=torch.bfloat16,
+                        non_blocking=True,
+                    )
+                else:
+                    wrapper.plan.assert_not_called()
 
 
 class TestSm120Views(unittest.TestCase):

@@ -952,12 +952,36 @@ class RqCascadeDecodeGraph:
         return output
 
 
+def _rq_decode_workspace_bytes(version, info, heads, head_dim):
+    """Return per-graph workspace capacities for FlashInfer DecodePlan (bytes)."""
+    # FlashInfer returns a TVM FFI Array on some builds.
+    try:
+        info = tuple(info)
+    except TypeError:
+        return None
+    if (version != "0.6.6"
+            or len(info) != 10 or info[8] != 1 or info[9] not in (0, 1)
+            or not all(isinstance(x, int) and x >= 0 for x in info)
+            or not info[0] or heads <= 0 or head_dim != 128):
+        return None
+    # scheduler.cuh: graph-mode padded rows depend on kernel occupancy and
+    # batch size, not live KV lengths. Offsets are bytes. Reserve 8 bytes per
+    # index even for int32, and float32 for both partial V and LSE.
+    rows, v, lse, request, tile, out, mask, chunk, _, split = info
+    index_end = max(request + rows * 8, tile + rows * 8,
+                    out + (rows + 1) * 8, chunk + 8, mask + rows if split else 0)
+    float_end = max(v + rows * heads * head_dim * 4, lse + rows * heads * 4) if split else 0
+    # Keep a non-null pointer even for a non-partitioned graph.
+    return tuple(max(4096, (n + 4095) // 4096 * 4096) for n in (float_end, index_end))
+
+
 class PyFlashinferDecodeAttnOp(object):
     def __init__(
         self,
         attn_configs: AttentionConfigs,
         attn_inputs: PyAttentionInputs,
     ) -> None:
+        self._rq_compact = False
         self.g_workspace_buffer = get_py_flashinfer_workspace_buffer()
         # attn_configs already has head_num and kv_head_num divided by tp_size
         self.local_head_num = attn_configs.head_num
@@ -974,6 +998,15 @@ class PyFlashinferDecodeAttnOp(object):
         self.kv_cache_dtype = attn_configs.kv_cache_dtype
         self.enable_cuda_graph = attn_inputs.is_cuda_graph
         self.cascade_graph = None
+        self.rq_refresh_decode_plan = (
+            self.enable_cuda_graph
+            and not self.use_tensor_core
+            and os.getenv("RQ_SM120_FLASHINFER_DECODE_KV") == "1"
+            and os.getenv("RQ_SM120_REFRESH_DECODE_PLAN") == "1"
+            and self.kv_cache_dtype == KvCacheDataType.BASE
+            and get_scalar_type(attn_inputs.dtype) == torch.bfloat16
+            and torch.cuda.get_device_capability() == (12, 0)
+        )
         if (os.getenv("RQ_ENABLE_CASCADE_GRAPH") == "1"
                 and os.getenv("RQ_SM120_FLASHINFER_DECODE_KV") == "1"
                 and self.enable_cuda_graph and not self.use_tensor_core
@@ -991,7 +1024,8 @@ class PyFlashinferDecodeAttnOp(object):
         self.fmha_params = rtp_llm_ops.FlashInferMlaAttnParams()
 
     def __del__(self):
-        release_py_flashinfer_workspace_buffer(self.g_workspace_buffer)
+        if not self._rq_compact and getattr(self, "g_workspace_buffer", None) is not None:
+            release_py_flashinfer_workspace_buffer(self.g_workspace_buffer)
 
     def set_params(self, params: rtp_llm_ops.FlashInferMlaAttnParams) -> None:
         """Set the params object to be used by this op."""
@@ -1031,7 +1065,8 @@ class PyFlashinferDecodeAttnOp(object):
             self._plan_cascade_graph()
             return self.fmha_params
 
-        if self.enable_cuda_graph and self.decode_wrapper._fixed_batch_size == 0:
+        first_graph_plan = self.enable_cuda_graph and self.decode_wrapper._fixed_batch_size == 0
+        if first_graph_plan:
             batch_size = attn_inputs.input_lengths.size(0)
             self.decode_wrapper._use_cuda_graph = True
             self.decode_wrapper._paged_kv_indptr_buf = (
@@ -1049,6 +1084,44 @@ class PyFlashinferDecodeAttnOp(object):
                     device=self.g_workspace_buffer.device,
                 )
 
+        self._plan_decode(attn_inputs, kv_datatype)
+        if (first_graph_plan and self.rq_refresh_decode_plan and not forbid_realloc
+                and os.getenv("RQ_SM120_COMPACT_DECODE_WORKSPACE") == "1"):
+            self._compact_graph_workspace(attn_inputs, kv_datatype)
+        return self.fmha_params
+
+    def _compact_graph_workspace(self, attn_inputs, kv_datatype):
+        import flashinfer
+
+        wrapper = self.decode_wrapper
+        info = getattr(wrapper, "_plan_info", None)
+        sizes = _rq_decode_workspace_bytes(
+            getattr(flashinfer, "__version__", None), info, self.local_head_num, self.head_dim_qk
+        )
+        if sizes is None:
+            logging.warning("RQ compact decode skipped: FlashInfer=%s plan_type=%s head_dim=%s",
+                            getattr(flashinfer, "__version__", None), type(info), self.head_dim_qk)
+            return
+        fp_bytes, idx_bytes = sizes
+        old = self.g_workspace_buffer
+        if fp_bytes > old.numel() or idx_bytes > wrapper._int_workspace_buffer.numel():
+            return
+        # Only during initialization, before capture. The first plan can
+        # enqueue a copy from pinned host storage owned by the wrapper.
+        torch.cuda.current_stream(old.device).synchronize()
+        fp = torch.zeros(fp_bytes, dtype=torch.uint8, device=old.device)
+        idx = torch.empty(idx_bytes, dtype=torch.uint8, device=old.device)
+        wrapper.reset_workspace_buffer(fp, idx)
+        self.g_workspace_buffer = fp
+        self._rq_compact = True
+        release_py_flashinfer_workspace_buffer(old)
+        self._plan_decode(attn_inputs, kv_datatype)
+        if tuple(wrapper._plan_info) != tuple(info):
+            raise RuntimeError("FlashInfer graph layout changed while resizing workspace")
+        logging.info("RQ_COMPACT_DECODE rows=%d padded=%d split=%d float=%d index=%d",
+                     wrapper._fixed_batch_size, info[0], info[9], fp_bytes, idx_bytes)
+
+    def _plan_decode(self, attn_inputs, kv_datatype):
         self.decode_wrapper.plan(
             self.fmha_params.decode_page_indptr_d,
             self.fmha_params.page_indice_d,
@@ -1060,16 +1133,13 @@ class PyFlashinferDecodeAttnOp(object):
             q_data_type=get_scalar_type(attn_inputs.dtype),
             kv_data_type=kv_datatype,
         )
-        return self.fmha_params
 
     def prepare_for_cuda_graph_replay(self, attn_inputs: PyAttentionInputs) -> None:
-        """Update buffer contents for CUDA graph replay without calling plan().
+        """Refresh the captured buffers before replay on the caller stream.
 
-        During CUDA graph replay, we must NOT call plan() because it may launch
-        GPU kernels on the current stream while the graph replays on the capture
-        stream, causing a race condition. We only need to update the page table
-        buffers in-place via fill_params — the pre-allocated buffers are already
-        wired into the decode_wrapper from the initial prepare() call.
+        CudaGraphRunner waits for the last forward event before calling us.
+        Static plans only need fill_params. SM120 partitioned decode must
+        also refresh the KV tile schedule before launching the next graph.
         """
         kv_cache_block_id_host = attn_inputs.kv_cache_kernel_block_id_host
         if kv_cache_block_id_host is None:
@@ -1084,6 +1154,30 @@ class PyFlashinferDecodeAttnOp(object):
         )
         if self.cascade_graph is not None:
             self._plan_cascade_graph()
+        elif self.rq_refresh_decode_plan:
+            self._refresh_partitioned_decode()
+
+    def _refresh_partitioned_decode(self) -> None:
+        # FlashInfer 0.6.6 DecodePlanInfo ends in enable_cuda_graph, split_kv.
+        # A non-partitioned graph has one tile per row regardless of KV length.
+        # Unknown layouts conservatively take the public planning path.
+        info = getattr(self.decode_wrapper, "_plan_info", None)
+        if isinstance(info, (tuple, list)) and len(info) == 10 and info[8] == 1 and info[9] == 0:
+            return
+        # Only host indptr and last-page lengths are needed for planning.
+        # fill_params already refreshed the captured page IDs on device.
+        self.decode_wrapper.plan(
+            self.fmha_params.decode_page_indptr_h,
+            self.fmha_params.page_indice_d,
+            self.fmha_params.paged_kv_last_page_len_h,
+            self.local_head_num,
+            self.local_kv_head_num,
+            self.head_dim_qk,
+            self.seq_size_per_block,
+            q_data_type=torch.bfloat16,
+            kv_data_type=torch.bfloat16,
+            non_blocking=True,
+        )
 
     def _plan_cascade_graph(self) -> None:
         self.cascade_graph.plan(

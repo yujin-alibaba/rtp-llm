@@ -403,3 +403,66 @@ Beam sizes, logits, CUDA selection and page ownership unchanged.
 Turn off every CHECK and VERIFY switch for timing. Verify ordered outputs
 against a fixed reference and compare at equal offered load. Only the KV
 address path is a candidate for raising the current steady throughput.
+
+### BF16 exact-width Decode on SM120
+
+Author 杨浩 · 2026-12-25
+
+For non-speculative RQ Decode, `RQ_SM120_FLASHINFER_DECODE_KV=1` now
+requires an exact captured row count. A miss uses eager execution immediately.
+Padded rows can otherwise append KV via stale host page IDs before the result
+is sliced. Rebuild the C++ graph runner and ship the matching Python module.
+
+For single-request Beam widths up to 100, overlay the following on the BF16
+dual-stream setup. Keep the existing CSR, model and sampler settings.
+
+```bash
+export RQ_SM120_FLASHINFER_DECODE_KV=1 ENABLE_CUDA_GRAPH=1
+export RQ_ENABLE_CASCADE_GRAPH=0 RQ_SM120_REFRESH_DECODE_PLAN=1
+export RQ_SM120_DUAL_STREAM=1 RQ_SM120_DUAL_SINGLE_PREFILL=1
+export RQ_SM120_DUAL_EARLY_FINISH=1
+export DECODE_CAPTURE_CONFIG="$(seq -s, 1 100),200,300,400"
+```
+
+Use FlashInfer 0.6.6 with BF16 KV, 64-token blocks, standard non-Tensor-Core
+decode, XQA off. The graph planner uses placeholder sequence lengths during
+capture. Small batches may partition KV, so refresh the live partition plan
+before replay. The refresh flag defaults to off. Keep it on when adding
+small exact-width graphs. Cascade changes the floating point reduction
+order independently of padding. Disable it for comparisons to eager BF16.
+
+Check free memory before increasing graph count. Each extra captured width
+retains a workspace and metadata. If constrained, use fewer exact widths
+and measure the fallback cost. Compare the entire ordered SID list with
+an eager reference across short and full widths, alternating order, and
+uniform open-loop arrivals. Recheck both admission and HTTP latency on
+the target checkpoint. For a conservative rollback set ENABLE_CUDA_GRAPH=0,
+disable Cascade, and restart the process.
+
+#### Size the workspace per captured Decode graph
+
+Author 杨浩 · 2026-12-26
+
+For the exact-width configuration above, set
+`RQ_SM120_COMPACT_DECODE_WORKSPACE=1` before starting the process. It
+defaults to off. Use the matching SM120 BF16 graph runner and enable the
+live plan refresh. Keep Cascade off for the ordered-output comparison.
+The switch changes only the Python attention module.
+
+The standard float and index buffers occupy 128 MiB and 8 MiB per graph.
+Before capture, use FlashInfer 0.6.6's graph plan offsets and padded row
+capacity to size the split-KV partials and indices. Each graph keeps its
+own fixed addresses. A non-split graph keeps a small non-null float buffer.
+The original allocation returns to the normal pool only after synchronization
+and replacement. Re-planning must yield the same layout before capture.
+There is no buffer resize during replay.
+
+This optimization requires the verified 10-field plan layout, 128-wide
+heads, standard BF16 graph Decode and the existing plan-refresh guard.
+Unrecognized versions or layouts keep the original buffers. Check
+`RQ_COMPACT_DECODE` in the log for each captured width. The runner also
+initializes the largest width once to determine output dtype. Measure
+GPU memory both after capture and at load, then compare ordered SID lists
+under uniform traffic. For rollback unset the compact switch and restart
+with enough free memory for the original buffers, or retain fewer exact
+widths with eager fallback. Keep the exact-row guard enabled.
