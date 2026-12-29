@@ -1,5 +1,6 @@
 """Shared RQ/PG contracts and opt-in SM120 BF16 execution settings."""
 
+import argparse
 import logging
 from typing import MutableMapping
 
@@ -82,8 +83,80 @@ _AUTO = {k: _REPLAY[k] for k in (
 _MODES = {"single": _DEFAULTS, "throughput": _THROUGHPUT, "replay": _REPLAY, "auto": _AUTO}
 
 
+# Keep the knobs in one place. They are launch-time budgets, not a
+# request-level list of supported Beam widths or token lengths.
+_GRAPH_OPTIONS = {
+    "RQ_SM120_DECODE_GRID_BUDGET": (0, 32, "Extra exact Decode graphs"),
+    "RQ_SM120_PREFILL_GRAPH_CAPACITY": (1, 64, "Prefill graph inventory budget"),
+    "RQ_SM120_PREFILL_GRAPH_WINDOW": (32, 1024, "Recent eligible layouts"),
+    "RQ_SM120_PREFILL_GRAPH_MIN_HITS": (2, 1024, "Occurrences before exact capture"),
+    "RQ_SM120_PREFILL_GRAPH_MAX_TOKENS": (1, 2147483647, "Exact capture token ceiling"),
+    "RQ_SM120_PREFILL_GRAPH_RESERVE_MB": (2048, 2147483647, "Minimum free MiB before capture"),
+}
+
+
+def add_graph_options(parser):
+    for name, (low, high, description) in _GRAPH_OPTIONS.items():
+        parser.add_argument("--" + name.lower(), default=None, type=str,
+                            help=f"{description} ({low}..{high}, {name})")
+
+
+def graph_cli_overrides(argv):
+    # Presets must be resolved before EnvArgumentParser binds CUDA settings.
+    # Leave native CLI flags (explicit graph lists included) to that parser.
+    parser = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
+    add_graph_options(parser)
+    args, _ = parser.parse_known_args(argv)
+    return {k.upper(): v for k, v in vars(args).items() if v is not None}
+
+
+def _graph_resources(env):
+    for name, (low, high, _) in _GRAPH_OPTIONS.items():
+        if name in env:
+            raw = env[name]
+            if not raw.isascii() or not raw.isdecimal() or not low <= int(raw) <= high:
+                raise ValueError(f"{name} must be an integer in [{low}, {high}]")
+    if env.get("ENABLE_FULL_PREFILL_CUDA_GRAPH", "0") != "1":
+        window = int(env.get("RQ_SM120_PREFILL_GRAPH_WINDOW", "512"))
+        if int(env.get("RQ_SM120_PREFILL_GRAPH_MIN_HITS", "3")) > window:
+            raise ValueError("Prefill graph minimum hits exceeds observation window")
+        if (env.get("RQ_SM120_PREFILL_GRAPH_SHARED", "1") != "1"
+                and int(env.get("RQ_SM120_PREFILL_GRAPH_CAPACITY", "10")) > 10):
+            raise ValueError("Private Prefill graphs support at most 10 entries")
+
+
+def configure_decode_inventory(config, env):
+    """Run after CLI binding, using the effective concurrency limit and manual keys."""
+    hw = config.py_hw_kernel_config
+    if (env.get("RQ_SM120_SHARED_EXECUTION") != "1"
+            or env.get("RQ_SM120_FLASHINFER_DECODE_KV") != "1"
+            or env.get("RQ_ENABLE_CASCADE_GRAPH") == "1"
+            or "RQ_SM120_DECODE_GRID_BUDGET" not in env or not hw.enable_cuda_graph
+            or hw.decode_capture_batch_sizes):
+        return
+    budget = int(env["RQ_SM120_DECODE_GRID_BUDGET"])
+    limit = int(config.concurrency_config.concurrency_limit)
+    if not 0 <= budget <= 32:
+        raise ValueError("Invalid Decode graph budget")
+    if limit <= 0:
+        raise ValueError("Exact Decode graphs require a positive concurrency limit")
+    # Keep legacy keys within the real allocation. Additional keys use the
+    # native concurrency bound, independent of the workload or its profile.
+    legacy = _THROUGHPUT["DECODE_CAPTURE_CONFIG"]
+    widths = {n for n in map(int, legacy.split(",")) if n <= limit}
+    stride = 1
+    while limit // stride > budget:
+        stride *= 2
+    original = len(widths)
+    widths.update(range(stride, limit + 1, stride))
+    hw.decode_capture_batch_sizes = sorted(widths)
+    logging.info("SM120 exact Decode limit=%d budget=%d added=%d keys=%d",
+                 limit, budget, len(widths) - original, len(widths))
+
+
 def _shared_graph_policy(env):
     """Choose resources by graph capability without changing the writer or scores."""
+    _graph_resources(env)
     if env.get("ENABLE_CUDA_GRAPH", "1") != "1":
         return
     full = env.get("ENABLE_FULL_PREFILL_CUDA_GRAPH", "0") == "1"
@@ -101,6 +174,7 @@ def _shared_graph_policy(env):
             step = (limit + 16 * budget - 1) // (16 * budget) * 16
             keys = [*range(step, limit, step), limit]
             env["PREFILL_CAPTURE_CONFIG"] = ",".join(map(str, keys))
+            logging.info("SM120 full Prefill limit=%d budget=%d keys=%d", limit, budget, len(keys))
     elif env.get("RQ_SM120_PREFILL_GRAPH", "1") == "1":
         env.setdefault("RQ_SM120_DEFER_PREFILL_PLAN", "1")
         shared = env.get("RQ_SM120_PREFILL_GRAPH_SHARED", "1") == "1"
@@ -199,11 +273,15 @@ def _resolve(env):
     return True
 
 
-def apply_rq_sm120_preset(env: MutableMapping[str, str]) -> bool:
+def apply_rq_sm120_preset(env: MutableMapping[str, str], *, overrides=None) -> bool:
     """Resolve in isolation, so conflicts never partially update the process."""
     proposed = dict(env)
+    if overrides:
+        if proposed.get("RQ_SM120_SHARED_EXECUTION") != "1" or not set(overrides) <= _GRAPH_OPTIONS.keys():
+            raise ValueError("Graph CLI tuning requires RQ_SM120_SHARED_EXECUTION=1")
+        proposed.update(overrides)
     enabled = _resolve(proposed)
-    env.update({k: v for k, v in proposed.items() if k not in env})
+    env.update({k: v for k, v in proposed.items() if env.get(k) != v})
     return enabled
 
 

@@ -59,7 +59,7 @@ def _layout(a, tokens):
 class PrefillGraphs:
     """Capture hot ordered layouts without padding, evicting graphs or delaying admission."""
 
-    def __init__(self, capacity=None, window=None, max_tokens=2048):
+    def __init__(self, capacity=None, window=None, max_tokens=None):
         self.share_scratch = os.getenv("RQ_SM120_PREFILL_GRAPH_SHARED") == "1"
         self.scratch = None
         if capacity is None:
@@ -74,7 +74,17 @@ class PrefillGraphs:
                 raise ValueError("RQ_SM120_PREFILL_GRAPH_WINDOW must be in [32, 1024]")
         self.capacity = capacity
         self.remaining = window
+        tuning = os.getenv("RQ_SM120_SHARED_EXECUTION") == "1"
+        self.min_hits = int(os.getenv("RQ_SM120_PREFILL_GRAPH_MIN_HITS", "3")) if tuning else 3
+        self.reserve_mb = int(os.getenv("RQ_SM120_PREFILL_GRAPH_RESERVE_MB", "2048")) if tuning else 2048
+        if max_tokens is None:
+            max_tokens = int(os.getenv("RQ_SM120_PREFILL_GRAPH_MAX_TOKENS", "2048")) if tuning else 2048
         self.max_tokens = max_tokens
+        if tuning:
+            if not (2 <= self.min_hits <= window and self.reserve_mb >= 2048 and max_tokens > 0):
+                raise ValueError("Invalid exact Prefill graph policy")
+            logging.info("SM120 exact Prefill capacity=%d window=%d min_hits=%d max_tokens=%d reserve_mb=%d",
+                         capacity, window, self.min_hits, max_tokens, self.reserve_mb)
         self.seen = Counter()
         self.recent = deque(maxlen=window) if os.getenv("RQ_SM120_MODE") == "auto" else None
         self.entries = {}
@@ -97,7 +107,7 @@ class PrefillGraphs:
         if key in self.entries and self.recent is None:
             return False
         self.seen[key] += 1
-        return key not in self.entries and self.seen[key] >= 3
+        return key not in self.entries and self.seen[key] >= self.min_hits
 
     def run(self, a, impl, kv, hidden, forward):
         from rtp_llm.models_py.modules.factory.attention.cuda_impl.py_flashinfer_mha import (
@@ -149,9 +159,9 @@ class PrefillGraphs:
             # joins it before replay. Never lend the scratch to eager or decode.
             if torch.cuda.get_device_capability(hidden.device) != (12, 0):
                 return None
-            if torch.cuda.mem_get_info(hidden.device)[0] < 2 * 1024**3:
+            if torch.cuda.mem_get_info(hidden.device)[0] < self.reserve_mb * 1024**2:
                 self.remaining = 0
-                logging.warning("RQ Prefill stopped new captures below 2 GiB free")
+                logging.warning("RQ Prefill stopped new captures below %d MiB free", self.reserve_mb)
                 return None
             if self.scratch is None:
                 self.scratch = torch.empty_like(impl.fmha_impl.g_workspace_buffer)

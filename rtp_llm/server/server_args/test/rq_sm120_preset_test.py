@@ -3,6 +3,8 @@ from argparse import Namespace
 
 from rtp_llm.server.server_args.rq_sm120_preset import (
     PRESET,
+    configure_decode_inventory,
+    graph_cli_overrides,
     apply_rq_sm120_preset,
     bound_rq_decode_graphs,
     validate_rq_sm120_args,
@@ -187,6 +189,50 @@ class RqPresetTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 apply_rq_sm120_preset(env)
             self.assertEqual(before, env)
+
+    def test_tuning_cli_and_atomic_validation(self):
+        env = dict(RQ_SM120_MODE="auto", RQ_PROFILE="rq", RQ_SM120_SHARED_EXECUTION="1",
+                   RQ_SM120_PREFILL_GRAPH_WINDOW="64")
+        cli = graph_cli_overrides(["--model_type", "qwen_3",
+                                   "--rq_sm120_prefill_graph_window", "128",
+                                   "--rq_sm120_prefill_graph_min_hits=5"])
+        apply_rq_sm120_preset(env, overrides=cli)
+        self.assertEqual(env["RQ_SM120_PREFILL_GRAPH_MIN_HITS"], "5")
+        self.assertEqual(env["RQ_SM120_PREFILL_GRAPH_WINDOW"], "128")
+        for key, value in [("PREFILL_GRAPH_MIN_HITS", "129"), ("PREFILL_GRAPH_MIN_HITS", "1"),
+                           ("PREFILL_GRAPH_RESERVE_MB", "2047"), ("PREFILL_GRAPH_MAX_TOKENS", "0"),
+                           ("DECODE_GRID_BUDGET", "-1"), ("DECODE_GRID_BUDGET", "33"),
+                           ("DECODE_GRID_BUDGET", "2+2"), ("PREFILL_GRAPH_WINDOW", "10")]:
+            before = env.copy()
+            with self.assertRaises(ValueError):
+                apply_rq_sm120_preset(env, overrides={"RQ_SM120_"+key:value})
+            self.assertEqual(before, env)
+
+    def test_grid_uses_native_capacity_and_backend(self):
+        def resolve(limit, budget, manual=(), **kw):
+            env = dict(RQ_SM120_SHARED_EXECUTION="1", RQ_SM120_FLASHINFER_DECODE_KV="1",
+                       RQ_SM120_DECODE_GRID_BUDGET=str(budget))
+            env.update(kw)
+            hw = Namespace(enable_cuda_graph=True, decode_capture_batch_sizes=list(manual))
+            config = Namespace(py_hw_kernel_config=hw, concurrency_config=Namespace(concurrency_limit=limit))
+            configure_decode_inventory(config, env)
+            return list(hw.decode_capture_batch_sizes)
+
+        for limit in (1, 77, 146, 333, 600, 1024, 4097):
+            old = [n for n in [*range(1,101), *range(200,601,100)] if n <= limit]
+            self.assertEqual(resolve(limit, 0), old)
+            for budget in (1, 4, 9, 32):
+                keys = resolve(limit, budget)
+                self.assertEqual(keys, sorted(set(keys)))
+                self.assertTrue(set(old).issubset(keys))
+                self.assertLessEqual(len(keys)-len(old), budget)
+                self.assertLessEqual(max(keys), limit)
+                self.assertEqual(keys, resolve(limit, budget, RQ_PROFILE="pg"))
+        self.assertEqual(resolve(600, 9), sorted(set(resolve(600,0)).union(range(64,601,64))))
+        self.assertEqual(resolve(600, 9, [8, 22]), [8, 22])
+        for kv in ({"RQ_SM120_FLASHINFER_DECODE_KV":"0"}, {"RQ_ENABLE_CASCADE_GRAPH":"1"},
+                   {"RQ_SM120_SHARED_EXECUTION":"0"}):
+            self.assertEqual(resolve(600, 9, **kv), [])
 
     def test_default_off(self):
         for given in ({}, {PRESET: "0", "RQ_FP8_ENABLE": "1"}):

@@ -40,6 +40,21 @@ class TestPipeline(unittest.TestCase):
         g.remaining = 0
         self.assertFalse(g._admit(a))
 
+    def test_hot_layout_policy(self):
+        from rtp_llm.models_py.model_desc.rq_prefill_graph import PrefillGraphs
+
+        with patch.dict(os.environ, RQ_SM120_MODE="auto", RQ_SM120_SHARED_EXECUTION="1",
+                        RQ_SM120_PREFILL_GRAPH_MIN_HITS="4",
+                        RQ_SM120_PREFILL_GRAPH_MAX_TOKENS="809",
+                        RQ_SM120_PREFILL_GRAPH_RESERVE_MB="3072"):
+            g = PrefillGraphs(capacity=2, window=6)
+            self.assertEqual((g.max_tokens, g.reserve_mb), (809, 3072))
+            a, b = (11, 23), (23, 11)
+            self.assertEqual([g._admit(k) for k in (a,b,a,b,a,b,a,a)],
+                             [False]*7+[True])
+            with self.assertRaises(ValueError):
+                PrefillGraphs(capacity=1, window=3)
+
     def test_graph_capacity(self):
         from rtp_llm.models_py.model_desc.rq_prefill_graph import PrefillGraphs
 

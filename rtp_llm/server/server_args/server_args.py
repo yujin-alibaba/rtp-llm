@@ -60,7 +60,10 @@ from rtp_llm.server.server_args.rpc_discovery_group_args import (
     init_rpc_discovery_group_args,
 )
 from rtp_llm.server.server_args.rq_sm120_preset import (
+    add_graph_options,
     apply_rq_sm120_preset,
+    configure_decode_inventory,
+    graph_cli_overrides,
     bound_rq_decode_graphs,
     validate_rq_sm120_args,
     validate_rq_profile,
@@ -518,7 +521,7 @@ def setup_args(args: Optional[Sequence[str]] = None) -> PyEnvConfigs:
     capacity estimator, reuse the exact same parser and config bindings without
     temporarily replacing global process arguments.
     """
-    rq_bf16 = apply_rq_sm120_preset(os.environ)
+    rq_bf16 = apply_rq_sm120_preset(os.environ, overrides=graph_cli_overrides(args))
     parser = EnvArgumentParser(description="RTP LLM")
 
     # 先创建配置对象
@@ -529,6 +532,7 @@ def setup_args(args: Optional[Sequence[str]] = None) -> PyEnvConfigs:
 
     # 使用统一的函数初始化所有参数组，并绑定到配置对象
     init_all_group_args(parser, py_env_configs)
+    add_graph_options(parser.add_argument_group("SM120 shared graph tuning"))
 
     # 解析参数（会自动应用所有配置绑定）
     parsed_args = parser.parse_args(args)
@@ -539,5 +543,7 @@ def setup_args(args: Optional[Sequence[str]] = None) -> PyEnvConfigs:
         # existing native graph policy (including padded Cascade) in auto.
         if os.environ.get("RQ_SM120_MODE") != "auto":
             bound_rq_decode_graphs(py_env_configs)
+        else:
+            configure_decode_inventory(py_env_configs, os.environ)
 
     return py_env_configs
