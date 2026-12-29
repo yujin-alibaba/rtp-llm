@@ -126,6 +126,68 @@ class RqPresetTest(unittest.TestCase):
                     apply_rq_sm120_preset(env)
                 self.assertEqual(env, old)
 
+    def test_shared_policy_uses_graph_backend_not_business_name(self):
+        for profile in ("rq", "pg"):
+            for full in ("0", "1"):
+                env = dict(RQ_PROFILE=profile, RQ_SM120_MODE="auto",
+                           ENABLE_FULL_PREFILL_CUDA_GRAPH=full,
+                           RQ_SM120_SHARED_EXECUTION="1", MAX_SEQ_LEN="2048")
+                apply_rq_sm120_preset(env)
+                self.assertEqual(env["RQ_SM120_COMPACT_DECODE_WORKSPACE"], "1")
+                for name in ("RQ_SM120_FLASHINFER_DECODE_KV", "RQ_SM120_FUSED_QK",
+                             "RQ_ENABLE_CASCADE_GRAPH", "DECODE_CAPTURE_CONFIG"):
+                    self.assertNotIn(name, env)
+                if full == "1":
+                    self.assertEqual(list(map(int, env["PREFILL_CAPTURE_CONFIG"].split(","))),
+                                     list(range(64, 2049, 64)))
+                    self.assertNotIn("RQ_SM120_PREFILL_GRAPH", env)
+                    self.assertNotIn("RQ_SM120_DEFER_PREFILL_PLAN", env)
+                else:
+                    self.assertNotIn("PREFILL_CAPTURE_CONFIG", env)
+                    self.assertEqual(env["RQ_SM120_PREFILL_GRAPH"], "1")
+                    self.assertEqual(env["RQ_SM120_DEFER_PREFILL_PLAN"], "1")
+                before = env.copy()
+                apply_rq_sm120_preset(env)
+                self.assertEqual(before, env)
+
+    def test_shared_policy_respects_explicit_resources_and_bounds(self):
+        base = dict(RQ_PROFILE="pg", RQ_SM120_MODE="auto",
+                    RQ_SM120_SHARED_EXECUTION="1", ENABLE_FULL_PREFILL_CUDA_GRAPH="1")
+        for cap in (1, 3, 32, 64):
+            for length in (1, 31, 1055, 4096, 8193):
+                env = dict(base, MAX_SEQ_LEN=str(length),
+                           RQ_SM120_PREFILL_GRAPH_CAPACITY=str(cap))
+                apply_rq_sm120_preset(env)
+                keys = list(map(int, env["PREFILL_CAPTURE_CONFIG"].split(",")))
+                self.assertEqual(keys, sorted(set(keys)))
+                self.assertLessEqual(len(keys), cap)
+                self.assertEqual(keys[-1], length)
+                self.assertGreater(keys[0], 0)
+        env = dict(base, PREFILL_CAPTURE_CONFIG="2048:128",
+                   RQ_SM120_COMPACT_DECODE_WORKSPACE="0", RQ_ENABLE_CASCADE_GRAPH="1")
+        apply_rq_sm120_preset(env)
+        self.assertEqual(env["PREFILL_CAPTURE_CONFIG"], "2048:128")
+        self.assertEqual(env["RQ_SM120_COMPACT_DECODE_WORKSPACE"], "0")
+        self.assertEqual(env["RQ_ENABLE_CASCADE_GRAPH"], "1")
+        env = dict(base, ENABLE_CUDA_GRAPH="0")
+        apply_rq_sm120_preset(env)
+        self.assertNotIn("PREFILL_CAPTURE_CONFIG", env)
+        self.assertNotIn("RQ_SM120_COMPACT_DECODE_WORKSPACE", env)
+
+    def test_shared_policy_conflicts_are_atomic(self):
+        for k, v in (("RQ_SM120_PREFILL_GRAPH_CAPACITY", "0"),
+                     ("RQ_SM120_PREFILL_GRAPH_CAPACITY", "65"),
+                     ("MAX_SEQ_LEN", "-1"), ("RQ_SM120_MODE", "replay"),
+                     ("RQ_SM120_SHARED_EXECUTION", "true"),
+                     ("RQ_SM120_PREFILL_GRAPH", "1")):
+            env = dict(RQ_PROFILE="rq", RQ_SM120_MODE="auto",
+                       RQ_SM120_SHARED_EXECUTION="1", ENABLE_FULL_PREFILL_CUDA_GRAPH="1")
+            env[k] = v
+            before = env.copy()
+            with self.assertRaises(ValueError):
+                apply_rq_sm120_preset(env)
+            self.assertEqual(before, env)
+
     def test_default_off(self):
         for given in ({}, {PRESET: "0", "RQ_FP8_ENABLE": "1"}):
             env = given.copy()

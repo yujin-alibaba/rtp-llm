@@ -1,15 +1,56 @@
 #include "rtp_llm/cpp/cuda_graph/cuda_graph_runner.h"
 #include "rtp_llm/cpp/cuda_graph/cuda_graph_device_shims.h"
 #include "rtp_llm/cpp/cuda_graph/cuda_graph_replay_contracts.h"
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstdlib>
+#include <cstring>
 #include <optional>
+#if USING_CUDA && !USING_ROCM
+#include <ATen/cuda/CUDAEvent.h>
+#endif
 
 namespace rtp_llm {
+namespace {
+// The full-graph runner captures from largest to smallest. Only bypass a
+// dominated key if the retained larger key covers its entire legal interval.
+// Keep all captured allocations alive, including those in a shared graph pool.
+[[maybe_unused]] bool preferLargerPrefill(int first_token, int larger, float current_ms, float larger_ms, double max_padding) {
+    if (first_token <= 0 || larger <= 0 || !std::isfinite(current_ms) || !std::isfinite(larger_ms)
+        || current_ms <= 0 || larger_ms <= 0) {
+        return false;
+    }
+    const double padding = static_cast<double>(larger - first_token) / larger;
+    return padding <= std::min(0.25, max_padding) && larger_ms < 0.90f * current_ms;
+}
+
+bool calibratePrefill() {
+#if USING_CUDA && !USING_ROCM
+    auto enabled = [](const char* key, const char* value) {
+        const char* flag = std::getenv(key);
+        return flag && std::strcmp(flag, value) == 0;
+    };
+    if (enabled("RQ_SM120_MODE", "auto") && enabled("RQ_SM120_SHARED_EXECUTION", "1")
+        && enabled("RQ_SM120_PREFILL_CALIBRATE", "1") && enabled("TP_SIZE", "1")
+        && enabled("PP_SIZE", "1") && enabled("DP_SIZE", "1")) {
+        const auto* gpu = at::cuda::getCurrentDeviceProperties();
+        return gpu->major == 12 && gpu->minor == 0;
+    }
+#endif
+    return false;
+}
+}  // namespace
+
 void CudaGraphRunner::capturePrefill() {
     RTP_LLM_LOG_INFO("Capture Prefill Start");
     // Pre-initialize all graph instances with keep_graph based on debug mode
     for (int seq_len : capture_range_) {
         graph_instances_.try_emplace(seq_len, enable_cuda_graph_debug_mode_);
     }
+    [[maybe_unused]] const bool calibrate = isGenerativePrefillCudaGraph() && calibratePrefill();
+    std::vector<int> retained;
+    [[maybe_unused]] float larger_ms = 0;
     int capture_range_size = capture_range_.size();
     for (int i = capture_range_size - 1; i >= 0; i--) {
         int seq_len = capture_range_[i];
@@ -150,7 +191,34 @@ void CudaGraphRunner::capturePrefill() {
                                     "full prefill CUDA graph startup self-check failed for bucket=%d",
                                     seq_len);
         }
+#if USING_CUDA && !USING_ROCM
+        if (calibrate) {
+            // The self-check above already warmed this graph. Benchmark only
+            // the runner's scratch pages, never customer input or live KV.
+            std::array<float, 5> samples{};
+            at::cuda::CUDAEvent start(cudaEventDefault), end(cudaEventDefault);
+            for (auto& sample : samples) {
+                start.record();
+                replayGraph(seq_len);
+                end.record();
+                end.synchronize();
+                sample = start.elapsed_time(end);
+            }
+            std::sort(samples.begin(), samples.end());
+            const float ms = samples[samples.size() / 2];
+            const int   first = i == 0 ? 1 : capture_range_[i - 1] + 1;
+            if (retained.empty() || !preferLargerPrefill(first, retained.back(), ms, larger_ms,
+                                                          full_prefill_max_padding_ratio_)) {
+                retained.push_back(seq_len);
+                larger_ms = ms;
+            }
+            RTP_LLM_LOG_INFO("PREFILL_CALIBRATION key=%d median_ms=%.4f selected=%d", seq_len, ms, retained.back());
+        }
+#endif
         RTP_LLM_LOG_INFO("capture success for seq_len: %d", seq_len);
+    }
+    if (!retained.empty()) {
+        capture_range_.assign(retained.rbegin(), retained.rend());
     }
     RTP_LLM_LOG_INFO("Capture Prefill End");
 }

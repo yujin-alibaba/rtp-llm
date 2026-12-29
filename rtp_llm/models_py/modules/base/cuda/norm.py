@@ -120,11 +120,22 @@ class FusedQKRMSNorm(nn.Module):
         self.kv_size = self.kv_head_num * self.size_per_head
         self.enable_pdl = enable_pdl
 
+    def _use_fused_qk(self, hidden_states):
+        if os.environ.get("RQ_SM120_FUSED_QK") != "1":
+            return False
+        if os.environ.get("RQ_SM120_SHARED_EXECUTION") != "1":
+            return os.environ.get("RQ_PROFILE") == "rq"
+        # The execution policy never selects a numerical variant implicitly.
+        return (
+            os.environ.get("RQ_SM120_MODE") == "auto"
+            and self.size_per_head == 128
+            and hidden_states.is_cuda and hidden_states.is_contiguous()
+            and hidden_states.dtype == self.q_weight.dtype == self.k_weight.dtype == torch.bfloat16
+            and torch.cuda.get_device_capability(hidden_states.device) == (12, 0)
+        )
+
     def forward(self, hidden_states: torch.Tensor):
-        if _RQ_LEGACY or (
-            os.environ.get("RQ_SM120_FUSED_QK") == "1"
-            and os.environ.get("RQ_PROFILE") == "rq"
-        ):
+        if _RQ_LEGACY or self._use_fused_qk(hidden_states):
             assert hidden_states.dim() == 2
             m, n = hidden_states.shape
             rtp_llm_ops.fused_qk_rmsnorm(

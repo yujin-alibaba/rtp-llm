@@ -45,6 +45,18 @@ class TestDecodeWorkspace(unittest.TestCase):
         self.assertIsNone(size("0.6.6", plan, 16, 128))
         self.assertIsNone(size(ver, plan, 16, 64))
 
+    def test_cascade_float_bounds_require_known_non_split_prefix(self):
+        ver = "0.6.9+e87d610f"
+        size = mha._cascade_workspace_bytes
+        prefix = (0,) * 13 + (1, 0)
+        tail = (124, 0, 1015808, 0, 496, 992, 1504, 1492, 1, 1)
+        self.assertEqual(size(ver, prefix, tail, 16, 128), 1024000)
+        for invalid in (None, (), prefix[:-1], prefix[:-1] + (1,), (0,) * 15):
+            self.assertIsNone(size(ver, invalid, tail, 16, 128))
+        self.assertIsNone(size("unknown", prefix, tail, 16, 128))
+        self.assertIsNone(size(ver, prefix, tail[:-1], 16, 128))
+        self.assertIsNone(size(ver, prefix, tail, 16, 64))
+
     def test_no_compact_buffers_in_shared_pool(self):
         with patch.object(mha, "release_py_flashinfer_workspace_buffer") as put:
             for compact in (True, False):

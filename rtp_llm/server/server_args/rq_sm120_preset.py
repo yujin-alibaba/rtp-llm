@@ -82,6 +82,33 @@ _AUTO = {k: _REPLAY[k] for k in (
 _MODES = {"single": _DEFAULTS, "throughput": _THROUGHPUT, "replay": _REPLAY, "auto": _AUTO}
 
 
+def _shared_graph_policy(env):
+    """Choose resources by graph capability without changing the writer or scores."""
+    if env.get("ENABLE_CUDA_GRAPH", "1") != "1":
+        return
+    full = env.get("ENABLE_FULL_PREFILL_CUDA_GRAPH", "0") == "1"
+    # Preserve explicitly supplied inventories. Native graphs reserve all keys
+    # before serving, whereas exact graphs allocate only on a hot layout.
+    if full:
+        if env.get("RQ_SM120_PREFILL_GRAPH") == "1":
+            raise ValueError("Full and exact Prefill graphs cannot both own capture")
+        if "PREFILL_CAPTURE_CONFIG" not in env:
+            limit = int(env.get("MAX_SEQ_LEN", "2048"))
+            budget = int(env.get("RQ_SM120_PREFILL_GRAPH_CAPACITY", "32"))
+            if limit <= 0 or not 1 <= budget <= 64:
+                raise ValueError("Full Prefill requires positive MAX_SEQ_LEN and 1..64 graphs")
+            # Cover the entire range, including non-divisible final buckets.
+            step = (limit + 16 * budget - 1) // (16 * budget) * 16
+            keys = [*range(step, limit, step), limit]
+            env["PREFILL_CAPTURE_CONFIG"] = ",".join(map(str, keys))
+    elif env.get("RQ_SM120_PREFILL_GRAPH", "1") == "1":
+        env.setdefault("RQ_SM120_DEFER_PREFILL_PLAN", "1")
+        shared = env.get("RQ_SM120_PREFILL_GRAPH_SHARED", "1") == "1"
+        env.setdefault("RQ_SM120_PREFILL_GRAPH_CAPACITY", "64" if shared else "10")
+    # The concrete wrapper still checks device, plan layout and capture state.
+    env.setdefault("RQ_SM120_COMPACT_DECODE_WORKSPACE", "1")
+
+
 def _resolve(env):
     profile = env.get("RQ_PROFILE")
     if profile is not None:
@@ -107,6 +134,9 @@ def _resolve(env):
                 raise ValueError(f"RQ_SM120_MODE conflicts with {key}")
     enabled = mode != "off"
     adaptive = mode == "auto"
+    policy = env.get("RQ_SM120_SHARED_EXECUTION", "0")
+    if policy not in ("0", "1") or (policy == "1" and not adaptive):
+        raise ValueError("RQ_SM120_SHARED_EXECUTION requires 0 or 1 and auto when enabled")
     if adaptive and profile is None:
         raise ValueError("RQ_SM120_MODE=auto requires RQ_PROFILE")
     kv_policy = "tail" if adaptive else "delta"
@@ -115,6 +145,8 @@ def _resolve(env):
     beam = "packed" if mode in ("replay", "auto") else "async"
     _group(env, "RQ_SM120_BEAM_IO", beam if enabled else None, _BEAM,
            ("BEAM_ASYNC_IO", "BEAM_OUTPUT_VIEWS", "BEAM_PACK_OUTPUT"))
+    if policy == "1":
+        _shared_graph_policy(env)
     if adaptive:
         # Sampler validates pinned buffers, single group and equal lengths.
         env.setdefault("RQ_SM120_BEAM_LAST_TOKEN", env["RQ_SM120_BEAM_ASYNC_IO"])
@@ -134,7 +166,7 @@ def _resolve(env):
     for key in ("RQ_SM120_COMPACT_DECODE_WORKSPACE", "RQ_SM120_FUSED_QK"):
         if key in env and env[key] not in ("0", "1"):
             raise ValueError(f"{key} must be 0 or 1")
-        if env.get(key) == "1" and not (profile == "rq" and enabled):
+        if env.get(key) == "1" and policy != "1" and not (profile == "rq" and enabled):
             raise ValueError(f"{key} requires an enabled RQ SM120 profile")
     for key in ("RQ_SM120_XQA",
                 "RQ_SM120_TRT_PREFILL", "RQ_SM120_TAIL_SINGLE_CTA"):

@@ -1314,6 +1314,23 @@ def _rq_decode_workspace_bytes(version, plan, heads, dim):
     return tuple(max(4096, ((n + 4095) // 4096) * 4096) for n in (floats, ints))
 
 
+def _cascade_workspace_bytes(version, prefix, tail, heads, dim):
+    """FA2 runs after CUDA-core Decode on the same scratch allocation.
+
+    The pinned FA2 PrefillPlan uses *no* float scratch with disable_split_kv.
+    Decode still gets its own occupancy-based bound even if its API accepted
+    disable_split_kv. Keep both wrappers' integer workspaces private.
+    """
+    try:
+        prefix = tuple(prefix)
+    except TypeError:
+        return None
+    if len(prefix) != 15 or prefix[-2:] != (1, 0):
+        return None
+    sizes = _rq_decode_workspace_bytes(version, tail, heads, dim)
+    return sizes[0] if sizes else None
+
+
 class PyFlashinferDecodeAttnOp(object):
     def __init__(
         self,
@@ -1329,11 +1346,6 @@ class PyFlashinferDecodeAttnOp(object):
         self.head_dim_vo = attn_configs.size_per_head
         self.seq_size_per_block = attn_configs.kernel_tokens_per_block
         self.use_tensor_core = determine_use_tensor_core_from_configs(attn_configs)
-        self.decode_wrapper = BatchDecodeWithPagedKVCacheWrapper(
-            self.g_workspace_buffer,
-            "HND",
-            use_tensor_cores=self.use_tensor_core,
-        )
         self.dtype = attn_configs.dtype
         self.kv_dtype = attn_kv_dtype(attn_configs)
         # CUDA-core decode dequantizes FP8 KV; tensor-core decode uses the
@@ -1362,6 +1374,23 @@ class PyFlashinferDecodeAttnOp(object):
                 rows,
                 attn_inputs.kv_cache_kernel_block_id.size(1),
             )
+        self._shared_graphs = (
+            os.getenv("RQ_SM120_SHARED_EXECUTION") == "1"
+            and os.getenv("RQ_SM120_MODE") == "auto"
+            and self.enable_cuda_graph and not self.use_tensor_core and not _RQ_LEGACY
+            and self.q_dtype == self.kv_dtype == self.dtype == torch.bfloat16
+            and os.getenv("RQ_SM120_COMPACT_DECODE_WORKSPACE") == "1"
+            and torch.cuda.get_device_capability(self.g_workspace_buffer.device) == (12, 0)
+        )
+        # Cascade already owns two wrappers. Do not retain a third unused
+        # Decode wrapper (including its device and pinned plan buffers).
+        self.decode_wrapper = None
+        if self.cascade_graph is None or not self._shared_graphs:
+            self.decode_wrapper = BatchDecodeWithPagedKVCacheWrapper(
+                self.g_workspace_buffer,
+                "HND",
+                use_tensor_cores=self.use_tensor_core,
+            )
         # Snapshot of the page indptr used by the last CUDA-core graph plan.
         # Dtype, head counts, and page size are fixed for this op's lifetime.
         self._cuda_core_plan_page_indptr_h: Optional[torch.Tensor] = None
@@ -1371,6 +1400,37 @@ class PyFlashinferDecodeAttnOp(object):
         buf = getattr(self, "g_workspace_buffer", None)
         if buf is not None and not self._rq_compact:
             release_py_flashinfer_workspace_buffer(buf)
+
+    def _compact_cascade_workspace(self):
+        """Rebuild before capture, never mutate a graph-bound pointer."""
+        import flashinfer
+        import logging
+
+        original = self.cascade_graph
+        prefix = getattr(original.prefix, "_plan_info", None)
+        tail = getattr(original.tail, "_plan_info", None)
+        size = _cascade_workspace_bytes(
+            flashinfer.__version__, prefix, tail, self.local_head_num, self.head_dim_qk
+        )
+        old = self.g_workspace_buffer
+        if size is None or size >= old.numel():
+            logging.info("Cascade workspace unchanged rows=%d version=%s prefix=%s tail=%s",
+                         original.rows, flashinfer.__version__, prefix, tail)
+            return
+        torch.cuda.current_stream(old.device).synchronize()
+        scratch = torch.zeros(size, dtype=torch.uint8, device=old.device)
+        candidate = RqCascadeDecodeGraph(scratch, original.rows, original.native_max_pages)
+        self._plan_cascade_graph(candidate)
+        if (tuple(candidate.prefix._plan_info) != tuple(prefix)
+                or tuple(candidate.tail._plan_info) != tuple(tail)):
+            logging.warning("Cascade plan changed, keeping original workspace")
+            return
+        self.cascade_graph = candidate
+        self.g_workspace_buffer = scratch
+        self._rq_compact = True
+        release_py_flashinfer_workspace_buffer(old)
+        logging.info("RQ_COMPACT_CASCADE rows=%d float=%d original=%d",
+                     candidate.rows, size, old.numel())
 
     def _compact_graph_workspace(self, attn_inputs):
         # Only before capture. Never replace captured buffers on replay, and
@@ -1407,7 +1467,9 @@ class PyFlashinferDecodeAttnOp(object):
 
     def set_params(self, params: rtp_llm_ops.FlashInferMlaAttnParams) -> None:
         """Install params before initial prepare and invalidate the plan snapshot."""
-        if self.decode_wrapper._fixed_batch_size != 0:
+        if (self.decode_wrapper is not None and self.decode_wrapper._fixed_batch_size != 0) or (
+            self.decode_wrapper is None and self.cascade_graph.prefix_offsets is not None
+        ):
             raise RuntimeError(
                 "FlashInfer decode params cannot be replaced after CUDA graph buffers "
                 "have been bound"
@@ -1441,8 +1503,10 @@ class PyFlashinferDecodeAttnOp(object):
             or self._cuda_core_cuda_graph_needs_replan()
         )
 
-    def _plan_cascade_graph(self) -> None:
-        self.cascade_graph.plan(
+    def _plan_cascade_graph(self, graph=None) -> None:
+        if graph is None:
+            graph = self.cascade_graph
+        graph.plan(
             self.fmha_params.decode_page_indptr_h,
             self.fmha_params.page_indice_h,
             self.fmha_params.paged_kv_last_page_len_h,
@@ -1545,7 +1609,11 @@ class PyFlashinferDecodeAttnOp(object):
             )
 
         if self.cascade_graph is not None:
+            first_plan = self.cascade_graph.prefix_offsets is None
             self._plan_cascade_graph()
+            if (first_plan and not forbid_realloc and self._shared_graphs
+                    and not torch.cuda.is_current_stream_capturing()):
+                self._compact_cascade_workspace()
             return self.fmha_params
 
         first_graph_plan = self.enable_cuda_graph and self.decode_wrapper._fixed_batch_size == 0
@@ -1571,10 +1639,14 @@ class PyFlashinferDecodeAttnOp(object):
 
         self._plan_decode_wrapper(attn_inputs)
         if (
-            first_graph_plan and not forbid_realloc and self.refresh_decode
+            first_graph_plan and not forbid_realloc
             and not self.use_tensor_core and not _RQ_LEGACY
             and self.cascade_graph is None and self.q_dtype == self.kv_dtype == torch.bfloat16
-            and os.getenv("RQ_PROFILE") == "rq"
+            and (self._shared_graphs or (
+                os.getenv("RQ_SM120_SHARED_EXECUTION") != "1"
+                and self.refresh_decode and os.getenv("RQ_PROFILE") == "rq"
+            ))
+            and not torch.cuda.is_current_stream_capturing()
             and os.getenv("RQ_SM120_COMPACT_DECODE_WORKSPACE") == "1"
         ):
             self._compact_graph_workspace(attn_inputs)
