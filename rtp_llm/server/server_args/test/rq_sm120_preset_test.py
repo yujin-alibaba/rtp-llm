@@ -61,6 +61,35 @@ class RqPresetTest(unittest.TestCase):
         self.assertNotIn("KV_CACHE_MEM_MB", env)
         self.assertNotIn("CUDA_MPS_PIPE_DIRECTORY", env)
 
+    def test_replay_alignment_is_rq_only_and_overridable(self):
+        expected = {
+            "RQ_SM120_FUSED_QK": "1",
+            "RQ_SM120_COMPACT_DECODE_WORKSPACE": "1",
+            "ENABLE_FLASHINFER_TRT_FMHA_V2": "0",
+            "ENABLE_PAGED_FLASHINFER_TRT_FMHA_V2": "0",
+        }
+        for profile in ("rq", "pg"):
+            for mode in ("off", "single", "throughput", "replay"):
+                env = {"RQ_PROFILE": profile, "RQ_SM120_MODE": mode}
+                apply_rq_sm120_preset(env)
+                for k, v in expected.items():
+                    if (profile, mode) == ("rq", "replay"):
+                        self.assertEqual(env[k], v)
+                    else:
+                        self.assertNotIn(k, env)
+        for k, v in expected.items():
+            override = "0" if v == "1" else "1"
+            env = {"RQ_PROFILE": "rq", "RQ_SM120_MODE": "replay", k: override}
+            apply_rq_sm120_preset(env)
+            self.assertEqual(env[k], override)
+        for k in ("RQ_SM120_FUSED_QK", "RQ_SM120_COMPACT_DECODE_WORKSPACE"):
+            for profile, flag in (("pg", "1"), ("rq", "typo")):
+                env = {"RQ_PROFILE": profile, "RQ_SM120_MODE": "replay", k: flag}
+                old = env.copy()
+                with self.assertRaises(ValueError):
+                    apply_rq_sm120_preset(env)
+                self.assertEqual(env, old)
+
     def test_default_off(self):
         for given in ({}, {PRESET: "0", "RQ_FP8_ENABLE": "1"}):
             env = given.copy()

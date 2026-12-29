@@ -121,7 +121,10 @@ class FusedQKRMSNorm(nn.Module):
         self.enable_pdl = enable_pdl
 
     def forward(self, hidden_states: torch.Tensor):
-        if _RQ_LEGACY:
+        if _RQ_LEGACY or (
+            os.environ.get("RQ_SM120_FUSED_QK") == "1"
+            and os.environ.get("RQ_PROFILE") == "rq"
+        ):
             assert hidden_states.dim() == 2
             m, n = hidden_states.shape
             rtp_llm_ops.fused_qk_rmsnorm(

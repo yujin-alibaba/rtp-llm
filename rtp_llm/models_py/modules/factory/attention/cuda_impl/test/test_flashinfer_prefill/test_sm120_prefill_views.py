@@ -31,6 +31,30 @@ class TestGraphScratch(unittest.TestCase):
             put.assert_called_once_with(owned)
 
 
+class TestDecodeWorkspace(unittest.TestCase):
+    def test_graph_bound_and_reject_unknown_abi(self):
+        plan = (124, 0, 1015808, 0, 496, 992, 1504, 1492, 1, 1)
+        size = mha._rq_decode_workspace_bytes
+        ver = "0.6.9+e87d610f"
+        self.assertEqual(size(ver, plan, 16, 128), (1024000, 4096))
+        self.assertEqual(size(ver, (600, 0, 0, 0, 2400, 4800, 0, 7204, 1, 0),
+                              16, 128), (4096, 12288))
+        for changed in (None, plan[:-1], plan[:-2] + (0, 1),
+                        plan[:-1] + (2,), (-1,) + plan[1:]):
+            self.assertIsNone(size(ver, changed, 16, 128))
+        self.assertIsNone(size("0.6.6", plan, 16, 128))
+        self.assertIsNone(size(ver, plan, 16, 64))
+
+    def test_no_compact_buffers_in_shared_pool(self):
+        with patch.object(mha, "release_py_flashinfer_workspace_buffer") as put:
+            for compact in (True, False):
+                op = object.__new__(mha.PyFlashinferDecodeAttnOp)
+                op._rq_compact = compact
+                op.g_workspace_buffer = torch.empty(4096, dtype=torch.uint8)
+                del op
+                self.assertEqual(put.call_count, int(not compact))
+
+
 class TestUnifiedCascade(unittest.TestCase):
     def test_uniform_and_fallback(self):
         graph = object.__new__(mha.RqCascadeDecodeGraph)

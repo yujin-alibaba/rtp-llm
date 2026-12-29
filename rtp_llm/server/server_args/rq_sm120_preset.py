@@ -104,7 +104,19 @@ def _resolve(env):
     # PG already performs host CSR traversal and uses split Q/K/V prefill.
     if "RQ_FAST_BEAM_RESPONSE" in env:
         env.setdefault("RTP_LLM_BATCHED_TERMINAL_OUTPUT", env["RQ_FAST_BEAM_RESPONSE"])
-    for key in ("RQ_SM120_COMPACT_DECODE_WORKSPACE", "RQ_SM120_XQA",
+    # D27 on SM120 used fused Q/K normalization and FlashInfer prefill.
+    # Keep the PG defaults and allow individual overrides for attribution.
+    if profile == "rq" and mode == "replay":
+        env.setdefault("RQ_SM120_FUSED_QK", "1")
+        env.setdefault("ENABLE_FLASHINFER_TRT_FMHA_V2", "0")
+        env.setdefault("ENABLE_PAGED_FLASHINFER_TRT_FMHA_V2", "0")
+        env.setdefault("RQ_SM120_COMPACT_DECODE_WORKSPACE", "1")
+    for key in ("RQ_SM120_COMPACT_DECODE_WORKSPACE", "RQ_SM120_FUSED_QK"):
+        if key in env and env[key] not in ("0", "1"):
+            raise ValueError(f"{key} must be 0 or 1")
+        if env.get(key) == "1" and not (profile == "rq" and enabled):
+            raise ValueError(f"{key} requires an enabled RQ SM120 profile")
+    for key in ("RQ_SM120_XQA",
                 "RQ_SM120_TRT_PREFILL", "RQ_SM120_TAIL_SINGLE_CTA"):
         if env.get(key) == "1":
             raise ValueError(f"{key} is not supported by this FlashInfer build")
