@@ -20,6 +20,26 @@ def inputs(lengths):
 
 
 class TestPipeline(unittest.TestCase):
+    def test_admission_with_changing_traffic(self):
+        from rtp_llm.models_py.model_desc.rq_prefill_graph import PrefillGraphs
+
+        with patch.dict(os.environ, RQ_SM120_MODE="auto"):
+            g = PrefillGraphs(capacity=1, window=5)
+        with patch.dict(os.environ, RQ_SM120_MODE="replay"):
+            frozen = PrefillGraphs(capacity=1, window=5)
+        a, b = (13, 20), (20, 13)
+        for key in [a, a] + [(i,) for i in range(1, 50)] + [b, a, b, a]:
+            self.assertFalse(g._admit(key))
+            self.assertFalse(frozen._admit(key))
+            self.assertLessEqual(sum(g.seen.values()), 5)
+        self.assertTrue(g._admit(b))
+        self.assertFalse(frozen._admit(b))
+        g.entries[b] = object()
+        self.assertFalse(g._admit(a))
+        g.entries.clear()
+        g.remaining = 0
+        self.assertFalse(g._admit(a))
+
     def test_graph_capacity(self):
         from rtp_llm.models_py.model_desc.rq_prefill_graph import PrefillGraphs
 

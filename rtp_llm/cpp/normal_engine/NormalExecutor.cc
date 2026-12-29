@@ -67,23 +67,36 @@ bool enabled(const char* name) {
 // Every destination remains private, including recycled sibling pages.
 bool tryBeamTailCopy(const KVCacheManager& manager, const torch::Tensor& mapping, const torch::Tensor& lengths,
                      GenerateStream& stream) {
-    static const bool enabled_here = enabled("RQ_SM120_KV_TAIL_COPY") && enabled("RQ_SM120_FLASHINFER_DECODE_KV");
+    // Auto only changes the copy span. In particular it must not select
+    // a different KV writer or invalidate padded Cascade graph buckets.
+    static const bool adaptive = [] {
+        const char* mode = std::getenv("RQ_SM120_MODE");
+        return mode && std::string_view(mode) == "auto";
+    }();
+    static const bool enabled_here = enabled("RQ_SM120_KV_TAIL_COPY")
+                                     && (adaptive || enabled("RQ_SM120_FLASHINFER_DECODE_KV"));
     if (!enabled_here || !stream.hasNumBeams() || stream.isContextStream() || stream.isFakeStream()) {
         return false;
     }
     using Plan    = BeamTailPlan;
     const auto& c = manager.cacheConfig();
+    const size_t width = c.seq_size_per_block;
+    if (!Plan::supports(width, adaptive)) {
+        return false;
+    }
+    const size_t row_bytes = width * Plan::token_bytes;
+    const size_t page_bytes = 2 * Plan::heads * row_bytes;
     if (c.groupNums() != 1 || !c.specForGroup(0) || c.use_mla || c.is_sparse ||
         c.use_independent_block_pools || c.use_typed_cache_regions || c.use_opaque_kv_cache_store ||
         c.dtype != TYPE_BF16 || c.layer_num == 0 || c.layer_num != c.layer_all_num || !c.mtp_sub_configs.empty() ||
-        c.seq_size_per_block != Plan::tokens || c.kernel_seq_size_per_block != Plan::tokens ||
-        c.kv_block_stride_bytes != Plan::page || c.kv_scale_stride_bytes != 0) {
+        c.kernel_seq_size_per_block != width ||
+        c.kv_block_stride_bytes != page_bytes || c.kv_scale_stride_bytes != 0) {
         return false;
     }
     const auto& spec = *c.specForGroup(0);
     if (spec.type != KVCacheSpecType::MultiHeadAttention ||
-        spec.seq_size_per_block != Plan::tokens ||
-        spec.block_size_bytes() != Plan::page || !mapping.device().is_cpu() || mapping.dim() != 2 ||
+        spec.seq_size_per_block != width ||
+        spec.block_size_bytes() != page_bytes || !mapping.device().is_cpu() || mapping.dim() != 2 ||
         mapping.size(1) != 3 || !mapping.is_contiguous() || mapping.scalar_type() != torch::kInt32 ||
         !mapping.size(0) || !lengths.defined() || !lengths.device().is_cpu() ||
         !lengths.is_contiguous() || lengths.scalar_type() != torch::kInt32) {
@@ -106,12 +119,16 @@ bool tryBeamTailCopy(const KVCacheManager& manager, const torch::Tensor& mapping
     const auto* lens = lengths.data_ptr<int32_t>();
     auto& cache = stream.streamCacheResource();
     if (delta && stream.outputTokenLen() == 1 && !cache.reuseCache() && stream.reuseLength() == 0 &&
-        lengths.numel() == mapping.size(0) + 1 && Plan::copyBytes(lens, lengths.numel(), true) &&
+        lengths.numel() == mapping.size(0) + 1 && Plan::copyBytes(lens, lengths.numel(), true, width) &&
         lens[0] == stream.inputLength()) {
         cache.armSiblingFork(lens[0]);
     }
-    const size_t offset = delta ? Plan::deltaOffset(lens, lengths.numel(), cache.inheritedTailPrefix()) : 0;
-    const size_t bytes  = offset ? Plan::row / Plan::tokens : Plan::copyBytes(lens, lengths.numel(), long_tail);
+    const size_t offset = delta ? Plan::deltaOffset(lens, lengths.numel(), cache.inheritedTailPrefix(), width) : 0;
+    const size_t bytes  = offset ? Plan::token_bytes : Plan::copyBytes(lens, lengths.numel(), long_tail, width);
+    if (audit && adaptive) {
+        RTP_LLM_LOG_INFO("RQ_AUTO_KV width=%zu rows=%ld pages=%ld bytes_per_head=%zu offset=%zu",
+                         width, long(lengths.numel()), long(mapping.size(0)), bytes, offset);
+    }
     if (!bytes) {
         return false;
     }
@@ -136,7 +153,7 @@ bool tryBeamTailCopy(const KVCacheManager& manager, const torch::Tensor& mapping
         for (uint32_t layer = 0; layer < c.layer_num; ++layer) {
             const auto& t = layers.at(layer).kv_addr;
             if (!t.defined() || !t.is_cuda() || t.dim() != 2 || !t.is_contiguous() ||
-                t.size(0) != c.block_num || t.stride(0) * t.element_size() != Plan::page ||
+                t.size(0) != c.block_num || t.stride(0) * t.element_size() != page_bytes ||
                 t.scalar_type() != torch::kBFloat16) {
                 return false;
             }
@@ -147,8 +164,8 @@ bool tryBeamTailCopy(const KVCacheManager& manager, const torch::Tensor& mapping
             const auto base = reinterpret_cast<int64_t>(first.kv_addr) + int64_t(offset);
             for (int64_t i = 0; i < mapping.size(0); ++i) {
                 const auto j = i * c.layer_num + layer;
-                ptrs[j] = base + int64_t(ids[3 * i + 1]) * int64_t(Plan::page);
-                ptrs[count + j] = base + int64_t(ids[3 * i + 2]) * int64_t(Plan::page);
+                ptrs[j] = base + int64_t(ids[3 * i + 1]) * int64_t(page_bytes);
+                ptrs[count + j] = base + int64_t(ids[3 * i + 2]) * int64_t(page_bytes);
             }
         }
         return true;
@@ -179,7 +196,7 @@ bool tryBeamTailCopy(const KVCacheManager& manager, const torch::Tensor& mapping
     // Expand the head offsets on device. Transfer just two addresses per
     // page/layer. Pinned storage and temporaries follow PyTorch stream lifetimes.
     auto bases   = host.to(torch::Device(torch::kCUDA), torch::kInt64, true);
-    auto offsets = torch::arange(0, Plan::page, Plan::row, bases.options());
+    auto offsets = torch::arange(0, page_bytes, row_bytes, bases.options());
     auto rows    = bases + offsets;
     auto src     = reinterpret_cast<const void* const*>(rows.data_ptr<int64_t>());
     auto dst     = reinterpret_cast<void* const*>(rows.data_ptr<int64_t>() + rows.numel() / 2);

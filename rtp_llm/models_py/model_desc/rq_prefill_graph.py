@@ -3,7 +3,7 @@
 import logging
 import os
 import threading
-from collections import Counter
+from collections import Counter, deque
 from dataclasses import dataclass
 
 import torch
@@ -57,7 +57,7 @@ def _layout(a, tokens):
 
 
 class PrefillGraphs:
-    """Capture repeated layouts only within the first eligible calls. Never pad or evict graphs."""
+    """Capture hot ordered layouts without padding, evicting graphs or delaying admission."""
 
     def __init__(self, capacity=None, window=None, max_tokens=2048):
         self.share_scratch = os.getenv("RQ_SM120_PREFILL_GRAPH_SHARED") == "1"
@@ -76,8 +76,28 @@ class PrefillGraphs:
         self.remaining = window
         self.max_tokens = max_tokens
         self.seen = Counter()
+        self.recent = deque(maxlen=window) if os.getenv("RQ_SM120_MODE") == "auto" else None
         self.entries = {}
         self.owner = None
+
+    def _admit(self, key):
+        # Auto keeps learning even when the first window contained only
+        # cold shapes. Never evict live CUDA allocations or retry on low VRAM.
+        if not self.remaining or len(self.entries) >= self.capacity:
+            return False
+        if self.recent is None:
+            self.remaining -= 1
+        else:
+            if len(self.recent) == self.recent.maxlen:
+                old = self.recent.popleft()
+                self.seen[old] -= 1
+                if not self.seen[old]:
+                    del self.seen[old]
+            self.recent.append(key)
+        if key in self.entries and self.recent is None:
+            return False
+        self.seen[key] += 1
+        return key not in self.entries and self.seen[key] >= 3
 
     def run(self, a, impl, kv, hidden, forward):
         from rtp_llm.models_py.modules.factory.attention.cuda_impl.py_flashinfer_mha import (
@@ -114,18 +134,13 @@ class PrefillGraphs:
             (n + impl.fmha_impl.page_size - 1) // impl.fmha_impl.page_size for n in key
         ):
             return None
-        may_capture = self.remaining > 0 and len(self.entries) < self.capacity
-        if may_capture:
-            self.remaining -= 1
+        capture_allowed = self._admit(key)
         entry = self.entries.get(key)
         if entry is not None:
             if entry.pages.shape != pages.shape or entry.hidden.shape != hidden.shape:
                 return None
             return entry.run(hidden, pages)
-        if not may_capture:
-            return None
-        self.seen[key] += 1
-        if self.seen[key] < 3:
+        if not capture_allowed:
             return None
 
         if self.share_scratch:

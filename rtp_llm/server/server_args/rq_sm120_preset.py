@@ -69,7 +69,17 @@ _REPLAY = {
     "RQ_SM120_PREFILL_GRAPH_WINDOW": "512",
     "WARM_UP": "0",
 }
-_MODES = {"single": _DEFAULTS, "throughput": _THROUGHPUT, "replay": _REPLAY}
+# Auto is an overlay on the deployed attention / graph policy. Do not
+# infer the writer, score contract or capture buckets from a model name.
+_AUTO = {k: _REPLAY[k] for k in (
+    "ACT_TYPE", "ENABLE_XQA", "ENABLE_CUDA_GRAPH", "RQ_SM120_PHASE_ENABLE",
+    "RQ_SM120_PREFILL_PLAN", "RQ_SM120_DECODE_PLAN", "RQ_SM120_DUAL_STREAM",
+    "RQ_SM120_DUAL_EARLY_FINISH", "RQ_SM120_DUAL_SINGLE_PREFILL",
+    "RQ_SM120_KV_TRIM_H2D", "RQ_SM120_CSR_ASYNC_UPLOAD",
+    "RTP_LLM_BATCHED_TERMINAL_OUTPUT", "RQ_SM120_PREFILL_GRAPH_SHARED",
+    "RQ_SM120_PREFILL_GRAPH_WINDOW",
+)}
+_MODES = {"single": _DEFAULTS, "throughput": _THROUGHPUT, "replay": _REPLAY, "auto": _AUTO}
 
 
 def _resolve(env):
@@ -89,18 +99,28 @@ def _resolve(env):
         if env.get(PRESET) == "1":
             mode = "throughput" if env.get("RQ_SM120_BF16_THROUGHPUT") == "1" else "single"
     elif mode != "off" and mode not in _MODES:
-        raise ValueError("RQ_SM120_MODE must be off, single, throughput or replay")
+        raise ValueError("RQ_SM120_MODE must be off, single, throughput, replay or auto")
     else:
         for key, active in ((PRESET, mode != "off"),
                             ("RQ_SM120_BF16_THROUGHPUT", mode == "throughput")):
             if key in env and env[key] != str(int(active)):
                 raise ValueError(f"RQ_SM120_MODE conflicts with {key}")
     enabled = mode != "off"
-    _group(env, "RQ_SM120_KV_COPY", "delta" if enabled else None, _KV,
+    adaptive = mode == "auto"
+    if adaptive and profile is None:
+        raise ValueError("RQ_SM120_MODE=auto requires RQ_PROFILE")
+    kv_policy = "tail" if adaptive else "delta"
+    _group(env, "RQ_SM120_KV_COPY", kv_policy if enabled else None, _KV,
            ("KV_TAIL_COPY", "KV_LONG_TAIL", "KV_DELTA", "KV_LAYER_BASES"))
-    beam = "packed" if mode == "replay" else "async"
+    beam = "packed" if mode in ("replay", "auto") else "async"
     _group(env, "RQ_SM120_BEAM_IO", beam if enabled else None, _BEAM,
            ("BEAM_ASYNC_IO", "BEAM_OUTPUT_VIEWS", "BEAM_PACK_OUTPUT"))
+    if adaptive:
+        # Sampler validates pinned buffers, single group and equal lengths.
+        env.setdefault("RQ_SM120_BEAM_LAST_TOKEN", env["RQ_SM120_BEAM_ASYNC_IO"])
+        if env.get("ENABLE_CUDA_GRAPH", "1") == "1" and env.get("ENABLE_FULL_PREFILL_CUDA_GRAPH", "0") == "0":
+            env.setdefault("RQ_SM120_PREFILL_GRAPH", "1")
+            env.setdefault("RQ_SM120_PREFILL_GRAPH_CAPACITY", "10")
     # PG already performs host CSR traversal and uses split Q/K/V prefill.
     if "RQ_FAST_BEAM_RESPONSE" in env:
         env.setdefault("RTP_LLM_BATCHED_TERMINAL_OUTPUT", env["RQ_FAST_BEAM_RESPONSE"])
@@ -127,14 +147,17 @@ def _resolve(env):
                     "RQ_LEGACY_NUMERICS", "ENABLE_XQA")
         if env.get(k) == "1"
     ]
-    if profile != "pg" and env.get("RQ_ENABLE_CASCADE_GRAPH") == "1":
+    if not adaptive and profile != "pg" and env.get("RQ_ENABLE_CASCADE_GRAPH") == "1":
         conflicts.append("RQ_ENABLE_CASCADE_GRAPH")
     for key in ("RQ_SM120_PREFILL_PLAN", "RQ_SM120_DECODE_PLAN"):
         if env.get(key, "bf16") not in ("bf16", "bf16,bf16,bf16,bf16"):
             conflicts.append(key)
     for key in ("RQ_SM120_REFRESH_DECODE_PLAN", "RQ_SM120_FLASHINFER_DECODE_KV"):
-        if env.get(key, "1") != "1":
+        if not adaptive and env.get(key, "1") != "1":
             conflicts.append(key)
+    if adaptive and env.get("RQ_SM120_FLASHINFER_DECODE_KV") == "1":
+        if env.setdefault("RQ_SM120_REFRESH_DECODE_PLAN", "1") != "1":
+            conflicts.append("RQ_SM120_REFRESH_DECODE_PLAN")
     if conflicts:
         raise ValueError(f"{PRESET} conflicts with {', '.join(conflicts)}")
     defaults = _MODES[mode]

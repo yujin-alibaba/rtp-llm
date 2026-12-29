@@ -36,5 +36,27 @@ int main() {
             }
         }
     }
+    for (size_t width : {16, 32, 64}) {
+        if (!Plan::supports(width, true) || Plan::supports(width, false) != (width == 64)) {
+            return 4;
+        }
+        for (int len = 1; len <= int(3 * width); ++len) {
+            std::vector<int32_t> lens(137, len);
+            const size_t bytes = (len % width) * 256;
+            const size_t offset = bytes > 256 ? bytes - 256 : 0;
+            if (Plan::copyBytes(lens.data(), lens.size(), true, width) != bytes ||
+                Plan::deltaOffset(lens.data(), lens.size(), len - 1, width) != offset) {
+                return 5;
+            }
+            lens.back() += 1;
+            if (Plan::copyBytes(lens.data(), lens.size(), true, width)) {
+                return 6;
+            }
+        }
+    }
+    if (Plan::supports(48, true) || Plan::copyBytes(mixed, 1, true, 0) ||
+        Plan::copyBytes(nullptr, 1, true, 16)) {
+        return 7;
+    }
     return 0;
 }

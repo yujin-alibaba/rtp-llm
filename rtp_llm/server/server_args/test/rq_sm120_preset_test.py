@@ -28,6 +28,42 @@ class RqPresetTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 validate_rq_profile(args, env)
 
+    def test_auto_uses_the_same_execution_settings_without_selecting_a_writer(self):
+        shared = []
+        for profile in ("rq", "pg"):
+            e = {"RQ_PROFILE": profile, "RQ_SM120_MODE": "auto"}
+            self.assertTrue(apply_rq_sm120_preset(e))
+            shared.append({k: v for k, v in e.items() if k.startswith("RQ_SM120_")})
+            self.assertEqual(e["RQ_SM120_KV_TAIL_COPY"], "1")
+            self.assertEqual(e["RQ_SM120_KV_DELTA"], "0")
+            self.assertEqual(e["RQ_SM120_BEAM_LAST_TOKEN"], "1")
+            self.assertEqual(e["RQ_SM120_PREFILL_GRAPH"], "1")
+            for key in ("RQ_ENABLE_CASCADE_GRAPH", "RQ_SM120_FLASHINFER_DECODE_KV",
+                        "DECODE_CAPTURE_CONFIG", "KV_CACHE_MEM_MB", "CONCURRENCY_LIMIT",
+                        "RQ_SM120_FUSED_QK", "WARM_UP"):
+                self.assertNotIn(key, e)
+            again = dict(e)
+            apply_rq_sm120_preset(again)
+            self.assertEqual(again, e)
+        self.assertEqual(*shared)
+
+    def test_auto_preserves_graph_and_rollback_controls(self):
+        e = dict(RQ_PROFILE="pg", RQ_SM120_MODE="auto", RQ_ENABLE_CASCADE_GRAPH="1",
+                 RQ_SM120_FLASHINFER_DECODE_KV="0", ENABLE_FULL_PREFILL_CUDA_GRAPH="1",
+                 RQ_SM120_KV_COPY="off", RQ_SM120_BEAM_IO="off",
+                 DECODE_CAPTURE_CONFIG="128,256", PREFILL_CAPTURE_CONFIG="2048:128")
+        given = dict(e)
+        apply_rq_sm120_preset(e)
+        self.assertTrue(given.items() <= e.items())
+        self.assertNotIn("RQ_SM120_PREFILL_GRAPH", e)
+        self.assertEqual(e["RQ_SM120_KV_TAIL_COPY"], "0")
+        self.assertEqual(e["RQ_SM120_BEAM_LAST_TOKEN"], "0")
+        with self.assertRaisesRegex(ValueError, "RQ_PROFILE"):
+            apply_rq_sm120_preset({"RQ_SM120_MODE": "auto"})
+        with self.assertRaisesRegex(ValueError, "REFRESH_DECODE_PLAN"):
+            apply_rq_sm120_preset(dict(RQ_PROFILE="rq", RQ_SM120_MODE="auto",
+                RQ_SM120_FLASHINFER_DECODE_KV="1", RQ_SM120_REFRESH_DECODE_PLAN="0"))
+
     def test_grouped_settings(self):
         for mode in ("single", "throughput"):
             env = {"RQ_PROFILE": "pg", "RQ_SM120_MODE": mode, "RQ_ENABLE_CASCADE_GRAPH": "1",

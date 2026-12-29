@@ -535,6 +535,9 @@ def setup_args(args: Optional[Sequence[str]] = None) -> PyEnvConfigs:
     validate_rq_profile(parsed_args, os.environ)
     if rq_bf16:
         validate_rq_sm120_args(parsed_args)
-        bound_rq_decode_graphs(py_env_configs)
+        # Only legacy presets inject a decode bucket list. Preserve the
+        # existing native graph policy (including padded Cascade) in auto.
+        if os.environ.get("RQ_SM120_MODE") != "auto":
+            bound_rq_decode_graphs(py_env_configs)
 
     return py_env_configs
