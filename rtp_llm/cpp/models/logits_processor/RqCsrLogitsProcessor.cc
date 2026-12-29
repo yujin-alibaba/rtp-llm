@@ -253,7 +253,14 @@ std::optional<ErrorInfo> RqCsrLogitsProcessor::process(const SamplerInputs& inpu
 
     auto mask = torch::ones({logits.numel()}, logits.options().dtype(torch::kBool));
     if (!allowed.empty()) {
-        auto indices = torch::tensor(allowed, torch::kInt64).to(logits.device());
+        static const bool async_upload = [] {
+            const char* value = std::getenv("RQ_SM120_CSR_ASYNC_UPLOAD");
+            return value && std::strcmp(value, "1") == 0;
+        }();
+        // Own the pinned storage until the current stream finishes the copy.
+        const bool upload = async_upload && logits.is_cuda();
+        auto host = torch::tensor(allowed, torch::TensorOptions().dtype(torch::kInt64).pinned_memory(upload));
+        auto indices = host.to(logits.device(), /*non_blocking=*/upload);
         mask.index_fill_(0, indices, false);
     }
     logits.masked_fill_(mask.view_as(logits), -std::numeric_limits<float>::infinity());

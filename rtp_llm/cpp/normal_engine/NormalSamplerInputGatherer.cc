@@ -134,9 +134,19 @@ SamplerInputs NormalSamplerInputGatherer::allocateSamplerInputs(const StreamGrou
     sampler_inputs.batch_size       = total_batch_size_in;
     sampler_inputs.batch_size_out   = total_batch_size_out;
     auto bs                         = (int64_t)total_batch_size_in;
-    sampler_inputs.sequence_lengths = torch::empty({bs}, torch::kInt32);
+    bool pin_beam = false;
+#if USING_CUDA
+    static const bool pin_requested = [] {
+        const auto* value = std::getenv("RQ_SM120_BEAM_ASYNC_IO");
+        return value && std::strcmp(value, "1") == 0;
+    }();
+    pin_beam = pin_requested && propose_step == 0 && stream_groups.allStreams().size() == 1 &&
+               stream_groups.allStreams().front()->hasNumBeams();
+#endif
+    const auto int_host = torch::TensorOptions().dtype(torch::kInt32).pinned_memory(pin_beam);
+    sampler_inputs.sequence_lengths = torch::empty({bs}, int_host);
     sampler_inputs.logits_processor_states_ptr.reset();
-    sampler_inputs.input_lengths  = torch::empty({bs}, torch::kInt32);
+    sampler_inputs.input_lengths  = torch::empty({bs}, int_host);
     sampler_inputs.num_beams_in   = torch::empty({bs}, torch::kLong);
     sampler_inputs.num_beams_out  = torch::empty({bs}, torch::kLong);
     static const auto pinned_int  = torch::TensorOptions(torch::kInt).pinned_memory(true);
@@ -154,10 +164,10 @@ SamplerInputs NormalSamplerInputGatherer::allocateSamplerInputs(const StreamGrou
     sampler_inputs.do_sample            = torch::empty({bs}, pinned_bool);
     sampler_inputs.finished_mask        = torch::empty({bs}, torch::kBool);
     if (stream_groups.needReturnCumLogProbs()) {
-        sampler_inputs.cum_log_probs = torch::empty({(int64_t)total_batch_size_in}, torch::kFloat32);
+        sampler_inputs.cum_log_probs = torch::empty({(int64_t)total_batch_size_in}, torch::TensorOptions().dtype(torch::kFloat32).pinned_memory(pin_beam));
     }
     sampler_inputs.token_ids =
-        torch::empty({(int64_t)total_batch_size_in, (int64_t)(sampler_inputs.step + 1)}, torch::kInt32);
+        torch::empty({(int64_t)total_batch_size_in, (int64_t)(sampler_inputs.step + 1)}, int_host);
     sampler_inputs.generator.resize(total_batch_size_in);
     return sampler_inputs;
 }

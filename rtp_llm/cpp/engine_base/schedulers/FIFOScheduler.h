@@ -22,6 +22,7 @@ public:
     ~FIFOScheduler() override;
 
     absl::StatusOr<std::list<GenerateStreamPtr>> schedule() override;
+    void enableRqDualStream() { rq_dual_stream_ = true; }
 
 public:
     // for test
@@ -40,6 +41,7 @@ private:
     // Context-parallel prefill can opt into single-request admission until
     // the model-side path supports per-request layouts.
     const bool cp_force_single_prefill_ = false;
+    bool rq_dual_stream_ = false;
 
     // TODO @wangyin support different beams run togather
 };

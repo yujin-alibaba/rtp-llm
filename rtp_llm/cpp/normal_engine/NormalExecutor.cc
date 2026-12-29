@@ -4,6 +4,15 @@
 #include "rtp_llm/models_py/bindings/core/ExecOps.h"
 #include <cstdlib>
 #include <algorithm>
+#if USING_CUDA
+#include <string_view>
+#include <ATen/cuda/CUDAContext.h>
+#include "rtp_llm/cpp/normal_engine/BeamTailPlan.h"
+#include "rtp_llm/models_py/bindings/common/kernels/batch_copy.h"
+#include <ATen/cuda/CUDAEvent.h>
+#include <c10/cuda/CUDAGuard.h>
+#include <c10/cuda/CUDACachingAllocator.h>
+#endif
 #include <memory>
 #include <string>
 #include "rtp_llm/cpp/utils/StatusUtil.h"
@@ -47,6 +56,149 @@ void holdSamplerInputHostBuffers(TensorHolder& holder, const SamplerInputs& inpu
 }
 
 }  // namespace
+#if USING_CUDA
+namespace {
+bool enabled(const char* name) {
+    const char* value = std::getenv(name);
+    return value && std::string_view(value) == "1";
+}
+
+// Reuse the existing uniform D2D kernel for the valid part of each HND row.
+// Every destination remains private, including recycled sibling pages.
+bool tryBeamTailCopy(const KVCacheManager& manager, const torch::Tensor& mapping, const torch::Tensor& lengths,
+                     GenerateStream& stream) {
+    static const bool enabled_here = enabled("RQ_SM120_KV_TAIL_COPY") && enabled("RQ_SM120_FLASHINFER_DECODE_KV");
+    if (!enabled_here || !stream.hasNumBeams() || stream.isContextStream() || stream.isFakeStream()) {
+        return false;
+    }
+    using Plan    = BeamTailPlan;
+    const auto& c = manager.cacheConfig();
+    if (c.groupNums() != 1 || !c.specForGroup(0) || c.use_mla || c.is_sparse ||
+        c.use_independent_block_pools || c.use_typed_cache_regions || c.use_opaque_kv_cache_store ||
+        c.dtype != TYPE_BF16 || c.layer_num == 0 || c.layer_num != c.layer_all_num || !c.mtp_sub_configs.empty() ||
+        c.seq_size_per_block != Plan::tokens || c.kernel_seq_size_per_block != Plan::tokens ||
+        c.kv_block_stride_bytes != Plan::page || c.kv_scale_stride_bytes != 0) {
+        return false;
+    }
+    const auto& spec = *c.specForGroup(0);
+    if (spec.type != KVCacheSpecType::MultiHeadAttention ||
+        spec.seq_size_per_block != Plan::tokens ||
+        spec.block_size_bytes() != Plan::page || !mapping.device().is_cpu() || mapping.dim() != 2 ||
+        mapping.size(1) != 3 || !mapping.is_contiguous() || mapping.scalar_type() != torch::kInt32 ||
+        !mapping.size(0) || !lengths.defined() || !lengths.device().is_cpu() ||
+        !lengths.is_contiguous() || lengths.scalar_type() != torch::kInt32) {
+        return false;
+    }
+    // PG carries group_id, src, dst. Only a single dense pool is eligible.
+    const auto* ids = mapping.data_ptr<int32_t>();
+    for (int64_t i = 0; i < mapping.size(0); ++i) {
+        if (ids[3*i] != 0 || uint32_t(ids[3*i+1]) >= c.block_num || uint32_t(ids[3*i+2]) >= c.block_num)
+            return false;
+    }
+    const auto* device = at::cuda::getCurrentDeviceProperties();
+    if (device->major != 12 || device->minor != 0) {
+        return false;
+    }
+
+    static const bool delta     = enabled("RQ_SM120_KV_DELTA");
+    static const bool long_tail = enabled("RQ_SM120_KV_LONG_TAIL");
+    static const bool audit     = enabled("RQ_SM120_KV_AUDIT");
+    const auto* lens = lengths.data_ptr<int32_t>();
+    auto& cache = stream.streamCacheResource();
+    if (delta && stream.outputTokenLen() == 1 && !cache.reuseCache() && stream.reuseLength() == 0 &&
+        lengths.numel() == mapping.size(0) + 1 && Plan::copyBytes(lens, lengths.numel(), true) &&
+        lens[0] == stream.inputLength()) {
+        cache.armSiblingFork(lens[0]);
+    }
+    const size_t offset = delta ? Plan::deltaOffset(lens, lengths.numel(), cache.inheritedTailPrefix()) : 0;
+    const size_t bytes  = offset ? Plan::row / Plan::tokens : Plan::copyBytes(lens, lengths.numel(), long_tail);
+    if (!bytes) {
+        return false;
+    }
+    const auto  count = mapping.size(0) * c.layer_num;
+    auto host = torch::empty({2, count, 1}, torch::TensorOptions().dtype(torch::kInt64).pinned_memory(true));
+    auto ptrs = host.data_ptr<int64_t>();
+    static const bool direct = enabled("RQ_SM120_KV_LAYER_BASES");
+    static const bool verify = enabled("RQ_SM120_KV_CHECK_BASES");
+    // The single MHA pool uses a 2-D tensor per layer. Resolve each base
+    // once per invocation, never across page recycling or pool changes.
+    const auto fill_by_layer = [&]() {
+        const auto layout = manager.allLayerCacheBase();
+        const auto& layers = layout.group(size_t(0));
+        if (layers.size() != c.layer_num || !c.block_num) {
+            return false;
+        }
+        for (int64_t i = 0; i < mapping.numel(); ++i) {
+            if (ids[i] < 0 || uint32_t(ids[i]) >= c.block_num) {
+                return false;
+            }
+        }
+        for (uint32_t layer = 0; layer < c.layer_num; ++layer) {
+            const auto& t = layers.at(layer).kv_addr;
+            if (!t.defined() || !t.is_cuda() || t.dim() != 2 || !t.is_contiguous() ||
+                t.size(0) != c.block_num || t.stride(0) * t.element_size() != Plan::page ||
+                t.scalar_type() != torch::kBFloat16) {
+                return false;
+            }
+            const auto first = manager.convertIndexToAddr(0, layer);
+            if (first.kv_addr != t.data_ptr() || first.kv_scale_addr) {
+                return false;
+            }
+            const auto base = reinterpret_cast<int64_t>(first.kv_addr) + int64_t(offset);
+            for (int64_t i = 0; i < mapping.size(0); ++i) {
+                const auto j = i * c.layer_num + layer;
+                ptrs[j] = base + int64_t(ids[3 * i + 1]) * int64_t(Plan::page);
+                ptrs[count + j] = base + int64_t(ids[3 * i + 2]) * int64_t(Plan::page);
+            }
+        }
+        return true;
+    };
+    const bool fast = (direct || verify) && fill_by_layer();
+    if (!fast || verify) {
+        for (int64_t i = 0; i < mapping.size(0); ++i) {
+            for (uint32_t layer = 0; layer < c.layer_num; ++layer) {
+                auto src = manager.convertIndexToAddr(ids[3 * i + 1], layer);
+                auto dst = manager.convertIndexToAddr(ids[3 * i + 2], layer);
+                if (!src.kv_addr || !dst.kv_addr || src.kv_scale_addr || dst.kv_scale_addr) {
+                    return false;
+                }
+                const auto j = i * c.layer_num + layer;
+                const auto from = reinterpret_cast<int64_t>(src.kv_addr) + int64_t(offset);
+                const auto to = reinterpret_cast<int64_t>(dst.kv_addr) + int64_t(offset);
+                if (fast) {
+                    RTP_LLM_CHECK(ptrs[j] == from && ptrs[count + j] == to);
+                }
+                ptrs[j] = from;
+                ptrs[count + j] = to;
+            }
+        }
+        if (verify) {
+            RTP_LLM_LOG_INFO("RQ_LAYER_CHECK fast=%d pairs=%ld", int(fast), long(count));
+        }
+    }
+    // Expand the head offsets on device. Transfer just two addresses per
+    // page/layer. Pinned storage and temporaries follow PyTorch stream lifetimes.
+    auto bases   = host.to(torch::Device(torch::kCUDA), torch::kInt64, true);
+    auto offsets = torch::arange(0, Plan::page, Plan::row, bases.options());
+    auto rows    = bases + offsets;
+    auto src     = reinterpret_cast<const void* const*>(rows.data_ptr<int64_t>());
+    auto dst     = reinterpret_cast<void* const*>(rows.data_ptr<int64_t>() + rows.numel() / 2);
+    if (audit) {
+        RTP_LLM_LOG_INFO("RQ_KV_PLAN step=%lu pages=%ld offset=%zu bytes=%zu",
+                         stream.outputTokenLen(), long(mapping.size(0)), offset, bytes);
+    }
+    const auto config = kernels::getBatchCopyConfig(&bytes, 1);
+    kernels::invokeBatchCopy(dst, src, nullptr, rows.numel() / 2, config, at::cuda::getCurrentCUDAStream().stream());
+    static thread_local bool logged = false;
+    if (!logged && enabled("RQ_SM120_LOG_BACKEND")) {
+        RTP_LLM_LOG_INFO("RQ SM120 KV tail copy active: head_bytes=%zu, pages=%ld", bytes, long(mapping.size(0)));
+        logged = true;
+    }
+    return true;
+}
+}  // namespace
+#endif
+
 
 NormalExecutor::ModelFactory NormalExecutor::test_model_factory = nullptr;
 
@@ -208,6 +360,12 @@ absl::Status NormalExecutor::process(const std::list<GenerateStreamPtr>& streams
     }
 
     StreamGroups stream_groups(streams);
+#if USING_CUDA
+    if (rq_dual_stream_ && !useStreamAsync() && stream_groups.contextStreams().size() == 1 &&
+        stream_groups.decodeStreams().size() == 1 && streams.size() == 2) {
+        return processRqPair(stream_groups);
+    }
+#endif
     prepareGrpcNormalDeviceState(stream_groups);
 
     if (useStreamAsync() && useDropBroadSync() && !gatherCanUseDeviceState(stream_groups)) {
@@ -265,7 +423,16 @@ absl::Status NormalExecutor::process(const std::list<GenerateStreamPtr>& streams
         // update kv cache
         if (model_input.kv_cache_update_mapping.defined()) {
             RTP_LLM_PROFILE_SCOPE("executor.kv_cache_update");
-            cache_manager_->blockBatchCopyForForward(model_input.kv_cache_update_mapping);
+            bool copied = false;
+#if USING_CUDA
+            if (rq_dual_stream_ && rq_tail_layout_ && streams.size() == 1 && !stream_groups.totalContextBatchSize()) {
+                copied = tryBeamTailCopy(*cache_manager_, model_input.kv_cache_update_mapping,
+                                         model_input.sequence_lengths, *streams.front());
+            }
+#endif
+            if (!copied) {
+                cache_manager_->blockBatchCopyForForward(model_input.kv_cache_update_mapping);
+            }
         }
     }
     {
@@ -377,6 +544,111 @@ absl::Status NormalExecutor::process(const std::list<GenerateStreamPtr>& streams
         return result;
     }
 }
+
+#if USING_CUDA
+absl::Status NormalExecutor::processRqPair(const StreamGroups& groups) {
+    // Keep the native batch format, logits, CSR and Beam state independent.
+    // Only GPU work overlaps. The host calls the model on one thread.
+    StreamGroups decode(groups.decodeStreams()), prefill(groups.contextStreams());
+    model_->releaseBuffers();
+    buffer_holder_.release();
+    CHECK_AND_RETURN_REF(di, batch_stream_processor_->gatherModelInput(decode, buffer_holder_));
+    CHECK_AND_RETURN_REF(pi, batch_stream_processor_->gatherModelInput(prefill, buffer_holder_));
+    for (const auto* in : {&di, &pi}) {
+        // Keep tail writes on main, before the ready event. The side stream
+        // must not read a recycled page until the delta is visible.
+        if (rq_tail_layout_ && in == &di && di.kv_cache_update_mapping.defined() && groups.decodeStreams().size() == 1 &&
+            tryBeamTailCopy(*cache_manager_, di.kv_cache_update_mapping, di.sequence_lengths,
+                            *groups.decodeStreams().front())) {
+            continue;
+        }
+        if (in->kv_cache_update_mapping.defined()) {
+            cache_manager_->blockBatchCopyForForward(in->kv_cache_update_mapping);
+        }
+    }
+    const auto main = c10::cuda::getCurrentCUDAStream();
+    // Use one stable high-priority stream per engine worker.
+    static thread_local const auto side = c10::cuda::getStreamFromPool(true, main.device_index());
+    at::cuda::CUDAEvent ready, done;
+    static const bool trace = std::getenv("RQ_SM120_DUAL_TRACE") && std::string(std::getenv("RQ_SM120_DUAL_TRACE")) == "1";
+    at::cuda::CUDAEvent p0(cudaEventDefault), p1(cudaEventDefault), d0(cudaEventDefault), d1(cudaEventDefault);
+    if (trace) p0.record(main);
+    ready.record(main);
+    const auto start = autil::TimeUtility::currentTimeInMicroSeconds();
+    auto po = model_->forward(pi);
+    if (trace) p1.record(main);
+    const auto middle = autil::TimeUtility::currentTimeInMicroSeconds();
+    auto finish = [&](const StreamGroups& batch, const GptModelInputs& input,
+                      GptModelOutputs& output, int64_t forward_us) -> absl::Status {
+        RtpLLMExecutorMetricsCollector c;
+        RtpLLMTokenPSMetricsCollector tps;
+        c.model_forward_us = forward_us;
+        CHECK_AND_RETURN_REF(rq_sample_input, batch_stream_processor_->gatherSamplerInput(batch, input, output));
+        holdSamplerInputHostBuffers(buffer_holder_, rq_sample_input);
+        auto sample = sampler_->forward(rq_sample_input);
+        auto status = batch_stream_processor_->dispatch(batch, {std::move(output), std::move(sample)});
+        reportMetrics(batch, c, tps, forward_us);
+        return status;
+    };
+    // Only final-step Beam outputs with no optional device payload may be
+    // dispatched on the producing stream. Keep Prefill on its graph owner.
+    static const bool early_requested = [] {
+        const auto* flag = std::getenv("RQ_SM120_DUAL_EARLY_FINISH");
+        return flag && std::string(flag) == "1";
+    }();
+    const auto active = groups.decodeStreams().front();
+    const bool early = early_requested && !active->returnLogits() && !active->calculateSoftmaxProbs() &&
+                       !active->calculateLoss() && !active->needReturnHiddenStates() &&
+                       !active->generateConfig()->return_hidden_states && decode.needReturnAllProbs() == ReturnAllProbsMode::NONE;
+    absl::Status status;
+    GptModelOutputs dout;
+    try {
+        c10::cuda::CUDAStreamGuard guard(side);
+        ready.block(side);
+        if (trace) d0.record(side);
+        dout = model_->forward(di);
+        if (trace) d1.record(side);
+        if (early) {
+            // Sampling and host copies consume Decode on its own stream.
+            // Join before the next sampler call and before reusing any buffers.
+            status = finish(decode, di, dout, autil::TimeUtility::currentTimeInMicroSeconds() - middle);
+        }
+        done.record(side);
+    } catch (...) {
+        side.synchronize();
+        throw;
+    }
+    done.block(main);
+    if (!early) {
+        // The sampler consumes decode tensors on main after the event. Prevent
+        // the allocator from recycling them early on their allocation stream.
+        auto retain = [&](const torch::Tensor& x) {
+            if (x.defined() && x.is_cuda()) {
+                c10::cuda::CUDACachingAllocator::recordStream(x.storage().data_ptr(), main);
+            }
+        };
+        retain(dout.logits);
+        retain(dout.hidden_states);
+        retain(dout.all_hidden_states);
+        retain(dout.all_logits);
+        retain(dout.softmax_result);
+        for (const auto& t : dout.moe_gating) retain(t);
+    }
+    const auto end = autil::TimeUtility::currentTimeInMicroSeconds();
+    RTP_LLM_LOG_INFO("csr_timing[stage=prefill] start_abs_us=%ld, forward_us=%ld, ctx_batch=%zu, gen_batch=%zu",
+                     start, middle - start, prefill.totalContextBatchSize(), decode.totalDecodeBatchSize());
+    if (!early) status = finish(decode, di, dout, end - middle);
+    if (status.ok()) status = finish(prefill, pi, po, middle - start);
+    if (trace) {
+        p1.synchronize();
+        d1.synchronize();
+        RTP_LLM_LOG_INFO("RQ_DUAL_TIMING early=%d p_end=%.4f d_begin=%.4f d_end=%.4f",
+                         int(early), p0.elapsed_time(p1), p0.elapsed_time(d0), p0.elapsed_time(d1));
+    }
+    model_->releaseBuffers();
+    return status;
+}
+#endif
 
 void NormalExecutor::reportMetrics(const StreamGroups&             stream_groups,
                                    RtpLLMExecutorMetricsCollector& executor_collector,

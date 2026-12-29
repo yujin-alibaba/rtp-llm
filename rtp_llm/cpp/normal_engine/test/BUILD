@@ -108,3 +108,19 @@ cc_test(
     env = device_test_envs(),
     exec_properties = {'gpu':'H20'},
 )
+
+cc_test(
+    name = "beam_tail_plan_test",
+    srcs = ["BeamTailPlanTest.cc"],
+    deps = ["//rtp_llm/cpp/normal_engine:normal_engine"],
+)
+
+cc_test(
+    name = "beam_recycle_plan_test",
+    srcs = ["BeamRecyclePlanTest.cc"],
+    copts = ["-UNDEBUG"],
+    deps = [
+        "//rtp_llm/cpp/engine_base/stream:stream",
+        "//rtp_llm/cpp/normal_engine:normal_engine",
+    ],
+)

@@ -27,6 +27,7 @@
 
 #if USING_CUDA
 #include "c10/cuda/CUDACachingAllocator.h"
+#include <cuda_runtime.h>
 #endif
 
 #ifdef __linux__
@@ -181,6 +182,33 @@ NormalEngine::NormalEngine(const EngineInitParams&                       params,
 
     initScheduler();
     step_profiler_.configureFromConfig(profiling_debug_logging_config);
+#if USING_CUDA
+    const char* dual = std::getenv("RQ_SM120_DUAL_STREAM");
+    if (dual && std::string(dual) == "1") {
+        int device = 0;
+        cudaDeviceProp prop{};
+        const bool ok = !runtime_config.use_batch_decode_scheduler && !propose_params_ &&
+            parsePDFusionSchedulerMode(runtime_config.fifo_scheduler_config.pdfusion_scheduler_mode) != PDFusionSchedulerMode::RATIO &&
+            !parallelism_config.prefill_cp_config.is_enabled() &&
+            (!std::getenv("RTP_LLM_STREAM_ASYNC") || std::string(std::getenv("RTP_LLM_STREAM_ASYNC")) == "0") &&
+            !params.py_model.is_none() && params.hw_kernel_config.enable_cuda_graph &&
+            parallelism_config.world_size == 1 && parallelism_config.tp_size == 1 &&
+            parallelism_config.dp_size == 1 && parallelism_config.pp_size == 1 &&
+            pd_sep_config.role_type == RoleType::PDFUSION && !ffn_disaggregate_config.enable_ffn_disaggregate &&
+            !kv_cache_config.reuse_cache && !kv_cache_config.enable_memory_cache &&
+            !kv_cache_config.enable_remote_cache && !kv_cache_config.enable_tiered_memory_cache &&
+            model_config_.moe_style == 0 && model_config_.model_type == "qwen_3" &&
+            cudaGetDevice(&device) == cudaSuccess && cudaGetDeviceProperties(&prop, device) == cudaSuccess &&
+            prop.major == 12 && prop.minor == 0;
+        RTP_LLM_LOG_INFO("RQ_DUAL requested=1 enabled=%d model=%s reuse=%d",
+                         int(ok), model_config_.model_type.c_str(), int(kv_cache_config.reuse_cache));
+        if (ok) {
+            static_cast<FIFOScheduler*>(scheduler_.get())->enableRqDualStream();
+            static_cast<NormalExecutor*>(executor_.get())->enableRqDualStream(
+                model_config_.attn_config.kv_head_num == 8 && model_config_.attn_config.size_per_head == 128);
+        }
+    }
+#endif
     (void)startLoop();
 }
 

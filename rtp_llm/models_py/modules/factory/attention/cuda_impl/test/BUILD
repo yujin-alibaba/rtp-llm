@@ -295,3 +295,21 @@ py_test(
         'gpu_count': '1',
     },
 )
+
+
+py_test(
+    name = "test_page_index_transfer",
+    srcs = ["test_page_index_transfer.py"],
+    deps = py_test_deps,
+    env = {"RQ_SM120_KV_TRIM_H2D": "1"},
+    tags = ["H20"],
+    exec_properties = {"gpu": "H20", "gpu_count": "1"},
+)
+
+py_test(
+    name = "test_sm120_prefill_views",
+    srcs = ["test_flashinfer_prefill/test_sm120_prefill_views.py"],
+    main = "test_flashinfer_prefill/test_sm120_prefill_views.py",
+    deps = py_test_deps + ["//rtp_llm:testlib"] + flashinfer_deps,
+    tags = ["manual", "sm12x"],
+)

@@ -3,6 +3,9 @@
 #include "rtp_llm/cpp/utils/ProfilingScope.h"
 
 #include <chrono>
+#include <cstdlib>
+#include <string>
+#include <memory>
 #include <mutex>
 
 using namespace std;
@@ -46,14 +49,48 @@ bool FIFOScheduler::evaluateRunningMemory(const list<GenerateStreamPtr>& streams
             return true;
         }
     }
-    // prefill and decode not mixed together
-    if (!running_streams_.empty()) {
+    if (!rq_dual_stream_ && !running_streams_.empty()) {
+        return false;
+    }
+    // Keep the shape of ordinary, non-streaming Beam requests independent
+    // of queue depth when exact single-request replay is required. A forced
+    // batch retains its own admission contract. No timers or lookahead.
+    static const bool single_prefill_requested = [] {
+        const auto* flag = std::getenv("RQ_SM120_DUAL_SINGLE_PREFILL");
+        return flag && std::string(flag) == "1";
+    }();
+    const bool single = rq_dual_stream_ && single_prefill_requested;
+    auto eligible = [](const GenerateStreamPtr& s) {
+        return !s->forceBatch() && !s->isFakeStream() && s->hasNumBeams() &&
+               !s->isStreaming() && s->generateConfig()->max_new_tokens > 1;
+    };
+    if (single && !streams.empty() && (eligible(streams.front()) || eligible(new_stream))) {
         return false;
     }
     // Conservative CP prefill mode: cap at one stream per round unless
     // runtime config explicitly allows CP prefill batching.
     if (cp_force_single_prefill_ && !streams.empty()) {
         return false;
+    }
+    // Never hold a decode waiting for a partner. Admit only the FIFO head,
+    // and only on the last step, so that different Beam depths never share
+    // a sampler call or become a mixed-depth decode batch on the next tick.
+    if (rq_dual_stream_ && !running_streams_.empty()) {
+        // Normally keep multi-request backlog draining. In single-Prefill
+        // mode allow the head to overlap even when more requests follow.
+        if (running_streams_.size() != 1 || !streams.empty() ||
+            !loading_cache_streams_.empty() || waiting_streams_.empty() || (!single && waiting_streams_.size() > 1) ||
+            waiting_streams_.front() != new_stream || !new_stream->isContextStream()) {
+            return false;
+        }
+        const auto& active = running_streams_.front();
+        if (!eligible(active) || !eligible(new_stream) || active->isContextStream() ||
+            active->outputTokenLen() + 1 != static_cast<size_t>(active->generateConfig()->max_new_tokens)) {
+            return false;
+        }
+        return active->currentBatchSize() > 0 && new_stream->contextLength() > 0 &&
+               running_streams_.size() + 1 <= max_generate_batch_size_ &&
+               size_t(active->currentBatchSize()) + size_t(new_stream->contextLength()) < max_batch_tokens_size_;
     }
     if (running_streams_.size() + streams.size() + 1 > max_generate_batch_size_) {
         return false;

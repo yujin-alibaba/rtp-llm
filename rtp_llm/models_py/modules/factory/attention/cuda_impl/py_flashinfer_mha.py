@@ -454,18 +454,53 @@ class PyFlashinferPrefillAttnOp(object):
         self.page_size = attn_configs.kernel_tokens_per_block
         # TODO: maybe use v_head_dim
         self.head_dim_vo = attn_configs.size_per_head
-        self.prefill_wrapper = BatchPrefillWithRaggedKVCacheWrapper(
-            self.g_workspace_buffer,
-            backend=backend,
+        self.backend = backend
+        self.defer_plan = (
+            os.getenv("RQ_SM120_DEFER_PREFILL_PLAN") == "1"
+            and os.getenv("RQ_SM120_PREFILL_GRAPH") == "1"
+            and not _RQ_LEGACY
+            and torch.is_inference_mode_enabled()
         )
+        self.pending_plan = None
+        self.prefill_wrapper = None
+        if not self.defer_plan:
+            self._init_wrapper()
         self.dtype = attn_configs.dtype
         self.q_dtype = attn_q_dtype(attn_configs)
         self.kv_dtype = attn_kv_dtype(attn_configs)
         self.is_causal = attn_configs.is_causal
         self.fmha_params = rtp_llm_ops.FlashInferMlaAttnParams()
 
+    def _init_wrapper(self):
+        self.prefill_wrapper = BatchPrefillWithRaggedKVCacheWrapper(
+            self.g_workspace_buffer, backend=self.backend
+        )
+
+    def use_graph_scratch(self, scratch):
+        """Give a retained graph its own plan but borrow the owner's split-K scratch."""
+        if self.g_workspace_buffer is None or self.backend not in ("auto", "fa2"):
+            return False
+        buf = self.g_workspace_buffer
+        if (
+            buf.device != scratch.device
+            or buf.dtype != scratch.dtype
+            or buf.shape != scratch.shape
+            or buf.data_ptr() == scratch.data_ptr()
+        ):
+            return False
+        # Construct separately, never patch FlashInfer internals. The graph
+        # replans below before any run. Its integer plan buffer stays private.
+        self.prefill_wrapper = BatchPrefillWithRaggedKVCacheWrapper(
+            scratch, backend=self.backend
+        )
+        self.g_workspace_buffer = None
+        release_py_flashinfer_workspace_buffer(buf)
+        return True
+
     def __del__(self):
-        release_py_flashinfer_workspace_buffer(self.g_workspace_buffer)
+        buf = getattr(self, "g_workspace_buffer", None)
+        if buf is not None:
+            release_py_flashinfer_workspace_buffer(buf)
 
     def set_params(self, params: rtp_llm_ops.FlashInferMlaAttnParams):
         """Set the params object to be used by this op."""
@@ -500,6 +535,16 @@ class PyFlashinferPrefillAttnOp(object):
             self.page_size,
         )
 
+        if self.defer_plan:
+            self.pending_plan = (cu_seqlens, self.dtype)
+        else:
+            self.plan_ragged(cu_seqlens, self.dtype)
+        return self.fmha_params
+
+    def plan_ragged(self, cu_seqlens, dtype):
+        if self.prefill_wrapper is None:
+            self._init_wrapper()
+        self.pending_plan = None
         self.prefill_wrapper.plan(
             cu_seqlens,
             cu_seqlens,
@@ -512,7 +557,6 @@ class PyFlashinferPrefillAttnOp(object):
             kv_data_type=self.kv_dtype,
             o_data_type=self.dtype,
         )
-        return self.fmha_params
 
     @staticmethod
     def support(attn_inputs: PyAttentionInputs) -> bool:
@@ -528,6 +572,8 @@ class PyFlashinferPrefillAttnOp(object):
         v: torch.Tensor,
         kv_cache: Optional[LayerKVCache] = None,
     ) -> torch.Tensor:
+        if self.pending_plan is not None:
+            self.plan_ragged(*self.pending_plan)
         q = quantize_to_fp8_if_needed(q, self.q_dtype)
         k = quantize_to_fp8_if_needed(k, self.kv_dtype)
         v = quantize_to_fp8_if_needed(v, self.kv_dtype)
@@ -1029,8 +1075,14 @@ class RqCascadeDecodeGraph:
     # FA2 query layout and plan reuse across graph replays.
     group_size = 20
     min_prefix_pages = 4
+    fast_layout = False
 
     def __init__(self, workspace, rows, max_pages):
+        self.group_size = int(os.getenv("RQ_CASCADE_GROUP_SIZE", self.group_size))
+        self.min_prefix_pages = int(os.getenv("RQ_CASCADE_MIN_PAGES", self.min_prefix_pages))
+        if self.group_size <= 0 or self.min_prefix_pages <= 0:
+            raise ValueError("Cascade group size and minimum prefix pages must be positive")
+        self.fast_layout = os.getenv("RQ_SM120_CASCADE_FAST_LAYOUT") == "1"
         self.rows = rows
         self.groups = (rows + self.group_size - 1) // self.group_size
         self.q_offsets = torch.tensor(
@@ -1098,9 +1150,39 @@ class RqCascadeDecodeGraph:
         self.tail_last_page_len.copy_(last, non_blocking=True)
         self.merge_mask.copy_(mask, non_blocking=True)
 
+    def _uniform_layout(self, offsets, pages):
+        # Verify the actual physical prefix of every row in each group.
+        # Never carry page IDs across steps or include the private last page.
+        if not self.rows:
+            return None
+        width = offsets[1]
+        count = width - 1
+        if (count <= 0 or count < self.min_prefix_pages
+                or offsets[-1] != width * self.rows
+                or offsets != list(range(0, offsets[-1] + 1, width))):
+            return None
+        prefix, prefix_offsets = [], [0]
+        for begin in range(0, self.rows, self.group_size):
+            first = offsets[begin]
+            shared = pages[first:first + count]
+            stop = offsets[min(self.rows, begin + self.group_size)]
+            # List slices compare in native code, avoiding a Python iteration
+            # per page and per Beam in the common, rectangular case.
+            for start in range(first + width, stop, width):
+                if pages[start:start + count] != shared:
+                    return None
+            prefix.extend(shared)
+            prefix_offsets.append(len(prefix))
+        return (prefix_offsets, list(range(self.rows + 1)), prefix,
+                pages[count::width], [True] * self.rows)
+
     def _build_layout(self, indptr, indices):
         offsets = indptr.tolist()
         page_ids = indices[: offsets[-1]].tolist()
+        if self.fast_layout:
+            layout = self._uniform_layout(offsets, page_ids)
+            if layout is not None:
+                return layout
         prefix_offsets, tail_offsets = [0], [0]
         prefix_pages, tail_pages, merge_mask = [], [], []
         for begin in range(0, self.rows, self.group_size):
@@ -1197,9 +1279,15 @@ class RqCascadeDecodeGraph:
                 flush=True,
             )
 
-    def run(self, q, kv_cache):
+    def run(self, q, kv_cache, projection=None):
         output, lse = self.tail.run(q, kv_cache, return_lse=True)
         prefix, prefix_lse = self.prefix.run(q, kv_cache, return_lse=True)
+        if projection is not None:
+            from rtp_llm.models_py.model_desc.rq_fp8_ops import cascade_projection
+
+            return cascade_projection(
+                output, lse, prefix, prefix_lse, self.merge_mask, projection
+            )
         merge_state_in_place(output, lse, prefix, prefix_lse, self.merge_mask)
         return output
 
@@ -1229,6 +1317,11 @@ class PyFlashinferDecodeAttnOp(object):
         # batch-prefill path and therefore shares attn_q_dtype().
         self.q_dtype = (
             attn_q_dtype(attn_configs) if self.use_tensor_core else self.dtype
+        )
+        self.refresh_decode = (
+            os.getenv("RQ_SM120_REFRESH_DECODE_PLAN") == "1"
+            and os.getenv("RQ_SM120_FLASHINFER_DECODE_KV") == "1"
+            and torch.cuda.get_device_capability() == (12, 0)
         )
         self.enable_cuda_graph = attn_inputs.is_cuda_graph
         self.cascade_graph = None
@@ -1285,7 +1378,8 @@ class PyFlashinferDecodeAttnOp(object):
 
     def _cuda_graph_replay_needs_replan(self) -> bool:
         return (
-            self._tensor_core_cuda_graph_needs_replan()
+            getattr(self, "refresh_decode", False)
+            or self._tensor_core_cuda_graph_needs_replan()
             or self._cuda_core_cuda_graph_needs_replan()
         )
 
@@ -1421,13 +1515,15 @@ class PyFlashinferDecodeAttnOp(object):
 
     def prepare_for_cuda_graph_replay(self, attn_inputs: PyAttentionInputs) -> None:
         """Refresh FlashInfer runtime buffers before replaying the captured graph."""
-        if self.cascade_graph is not None or not attn_inputs.sequence_lengths.is_cuda:
+        if (self.cascade_graph is not None or getattr(self, "refresh_decode", False)
+                or not attn_inputs.sequence_lengths.is_cuda):
             # Host pipeline: refresh the host mirrors and re-plan when the
             # selected backend's cached metadata no longer matches them.
             block_id_host = attn_inputs.kv_cache_kernel_block_id
             if block_id_host is None or block_id_host.numel() == 0:
                 block_id_host = attn_inputs.kv_cache_kernel_block_id_device
             if (self.cascade_graph is not None and self.cascade_graph.decode_flattener is not None
+                and os.getenv("RQ_SM120_FLASHINFER_DECODE_KV") != "1"
                 and not attn_inputs.is_prefill and not attn_inputs.is_target_verify
                 and (attn_inputs.prefix_lengths is None or attn_inputs.prefix_lengths.numel() == 0)
                 and not torch.cuda.is_current_stream_capturing()):
@@ -1476,7 +1572,7 @@ class PyFlashinferDecodeAttnOp(object):
         return True
 
     def forward(
-        self, q: torch.Tensor, kv_cache: Optional[LayerKVCache], params: ParamsBase
+        self, q: torch.Tensor, kv_cache: Optional[LayerKVCache], params: ParamsBase, projection=None
     ) -> torch.Tensor:
         assert kv_cache is not None, "kv_cache is required"
         q = quantize_to_fp8_if_needed(
@@ -1493,6 +1589,8 @@ class PyFlashinferDecodeAttnOp(object):
             )
         # Decode FP8 defaults to unit scales and the output dtype from plan().
         if self.cascade_graph is not None:
+            if projection is not None:
+                return self.cascade_graph.run(q, paged_kv_cache, projection)
             return self.cascade_graph.run(q, paged_kv_cache)
         return self.decode_wrapper.run(q, paged_kv_cache)
 
@@ -1507,7 +1605,6 @@ class PyFlashinferDecodeImpl(FMHAImplBase):
         # Create implementations
         self.need_rope_kv_cache = attn_configs.need_rope_kv_cache
         self.fmha_impl = PyFlashinferDecodeAttnOp(attn_configs, attn_inputs)
-        self.rope_impl = FusedRopeKVCacheDecodeOp(attn_configs)
         self.attn_configs = attn_configs
 
         # Store input info
@@ -1516,12 +1613,35 @@ class PyFlashinferDecodeImpl(FMHAImplBase):
         self.fmha_params = rtp_llm_ops.FlashInferMlaAttnParams()
         self.fmha_impl.set_params(self.fmha_params)
         self.fmha_impl.prepare(attn_inputs)
-        self.rope_params = self.rope_impl.prepare(attn_inputs)
+        self.separate_kv = (
+            os.getenv("RQ_SM120_FLASHINFER_DECODE_KV") == "1"
+            and self.need_rope_kv_cache
+            and torch.cuda.get_device_capability() == (12, 0)
+        )
+        if self.separate_kv:
+            if (
+                attn_configs.rope_config.style in (RopeStyle.No, RopeStyle.Mrope)
+                or attn_configs.kv_cache_dtype != KvCacheDataType.BASE
+            ):
+                raise ValueError("SM120 split decode requires RoPE and unquantized KV")
+            self.decode_rotary = MhaRotaryEmbeddingOp(attn_configs)
+            self.decode_rotary.set_params(self.fmha_params)
+            self.decode_writer = KVCacheWriteOp(
+                attn_configs.kv_head_num,
+                attn_configs.size_per_head,
+                attn_configs.kernel_tokens_per_block,
+            )
+            self.decode_writer.set_params(self.fmha_params)
+        else:
+            self.rope_impl = FusedRopeKVCacheDecodeOp(attn_configs)
+            self.rope_params = self.rope_impl.prepare(attn_inputs)
         self.write_cache_store_impl = common.create_write_cache_store_impl(attn_inputs)
 
     def prepare_cuda_graph(self, attn_inputs: PyAttentionInputs) -> None:
         """Prepare FlashInfer/RoPE buffers and metadata for CUDA graph replay."""
         self.fmha_impl.prepare_for_cuda_graph_replay(attn_inputs)
+        if getattr(self, "separate_kv", False):
+            return
         if self.need_rope_kv_cache:
             # Update rope params for correct position encoding during replay.
             new_rope_params = self.rope_impl.prepare(
@@ -1541,14 +1661,26 @@ class PyFlashinferDecodeImpl(FMHAImplBase):
     ) -> bool:
         return not attn_configs.use_mla
 
+    def supports_rq_merge_o(self, width):
+        op = self.fmha_impl
+        return (
+            isinstance(op, PyFlashinferDecodeAttnOp)
+            and op.cascade_graph is not None and op.local_head_num % 8 == 0
+            and op.local_head_num * op.head_dim_vo == width
+        )
+
     def forward(
         self,
         qkv: torch.Tensor,
         kv_cache: Optional[LayerKVCache],
         layer_idx: int = 0,
+        projection=None,
     ) -> torch.Tensor:
         # Apply RoPE and KV Cache processing
-        if self.need_rope_kv_cache:
+        if getattr(self, "separate_kv", False):
+            qkv, key, value = self.decode_rotary.forward(qkv)
+            self.decode_writer.forward(key, value, kv_cache)
+        elif self.need_rope_kv_cache:
             qkv = self.rope_impl.forward(qkv, kv_cache, self.rope_params)
 
         # Apply write cache store if needed
@@ -1557,4 +1689,6 @@ class PyFlashinferDecodeImpl(FMHAImplBase):
         )
 
         # Execute FMHA forward
+        if projection is not None:
+            return self.fmha_impl.forward(qkv, kv_cache, self.fmha_params, projection)
         return self.fmha_impl.forward(qkv, kv_cache, self.fmha_params)

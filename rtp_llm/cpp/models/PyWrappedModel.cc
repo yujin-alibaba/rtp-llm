@@ -13,8 +13,6 @@
 #include <vector>
 #include "rtp_llm/cpp/pybind/PyUtils.h"
 #include "rtp_llm/cpp/utils/AssertUtils.h"
-#include <cstdlib>
-#include <cstring>
 #include <iostream>
 #include <numeric>
 #include "rtp_llm/cpp/utils/DevicePerfWrapper.h"
@@ -962,9 +960,20 @@ GptModelOutputs PyWrappedModel::forward(const GptModelInputs& inputs) {
             RTP_LLM_LOG_DEBUG("[PyWrappedModel] using normal forward, is_target_verify=%d, is_prefill=%d",
                               py_model_inputs.attention_inputs.is_target_verify,
                               py_model_inputs.attention_inputs.is_prefill);
-            held_attn_pyobj_      = py_model_.attr("prepare_fmha_impl")(py_model_inputs, false);
+            auto attn = py_model_.attr("prepare_fmha_impl")(py_model_inputs, false);
+            // A paired eager fallback must not return the first attention
+            // workspace to the pool before both streams have joined.
+            static const bool dual_requested = [] {
+                const auto* flag = std::getenv("RQ_SM120_DUAL_STREAM");
+                return flag && std::string(flag) == "1";
+            }();
+            if (dual_requested && held_attn_pyobj_.ptr()) {
+                held_attn_pyobj_ = py::make_tuple(held_attn_pyobj_, attn);
+            } else {
+                held_attn_pyobj_ = attn;
+            }
             auto py_model_forward = py_model_.attr("forward");
-            auto outputs          = py_model_forward(py_model_inputs, held_attn_pyobj_);
+            auto outputs          = py_model_forward(py_model_inputs, attn);
             py_model_outputs      = outputs.cast<PyModelOutputs>();
             hidden_states         = py_model_outputs.hidden_states.clone();
         }

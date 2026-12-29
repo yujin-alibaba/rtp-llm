@@ -40,6 +40,10 @@ public:
                                RtpLLMTokenPSMetricsCollector&  tps_collector,
                                int64_t                         tps_execute_time_us);
 
+    void enableRqDualStream(bool tail_layout) {
+        rq_dual_stream_ = true;
+        rq_tail_layout_ = tail_layout;
+    }
     void setBatchProcessor(std::unique_ptr<NormalBatchStreamProcessor> processor) {
         batch_stream_processor_ = std::move(processor);
     }
@@ -91,6 +95,11 @@ protected:
     void checkModelInputsOnCuda(const GptModelInputs& model_input, const char* tag) const;
 
 private:
+    bool rq_dual_stream_ = false;
+    bool rq_tail_layout_ = false;
+#if USING_CUDA
+    absl::Status processRqPair(const StreamGroups& groups);
+#endif
     std::unique_ptr<ModelBase>                                               model_;
     std::unique_ptr<Sampler>                                                 sampler_;
     std::unique_ptr<NormalBatchStreamProcessor>                              batch_stream_processor_;

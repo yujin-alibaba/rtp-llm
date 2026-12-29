@@ -1,0 +1,172 @@
+"""Bounded, opt-in, exact-layout graphs for single-stream Qwen3 RQ Prefill."""
+
+import logging
+import os
+import threading
+from collections import Counter
+from dataclasses import dataclass
+
+import torch
+
+
+@dataclass
+class _Replay:
+    graph: torch.cuda.CUDAGraph
+    hidden: torch.Tensor
+    output: torch.Tensor
+    pages: torch.Tensor
+    # Keep the FlashInfer workspace, indptr, RoPE and KV allocations alive.
+    owners: tuple
+    hits: int = 0
+
+    def run(self, hidden, pages):
+        self.hidden.copy_(hidden)
+        self.pages.copy_(pages)
+        self.graph.replay()
+        self.hits += 1
+        if self.hits == 1:
+            logging.info("RQ_PREFILL_REPLAY tokens=%d", hidden.size(0))
+        # C++ consumes this request's result after Python returns.
+        return self.output.clone()
+
+
+def _layout(a, tokens):
+    positions = getattr(a, "position_ids", None)
+    if positions is None:
+        positions = getattr(a, "combo_position_ids", None)
+    if (
+        not a.is_prefill
+        or a.is_target_verify
+        or a.is_s_padded
+        or a.is_cuda_graph
+        or getattr(a, "context_parallel_info", None) is not None
+        or a.cache_store_inputs is not None
+        or a.sequence_lengths.numel()
+        or (positions is not None and positions.numel())
+        or a.input_lengths.device.type != "cpu"
+        or a.prefix_lengths.device.type != "cpu"
+        or a.input_lengths.ndim != 1
+        or len(getattr(a, "kv_cache_kernel_block_id_device_by_group", None) or ()) > 1
+        or any(a.prefix_lengths.tolist())
+    ):
+        return None
+    lengths = tuple(a.input_lengths.tolist())
+    if not lengths or min(lengths) <= 0 or sum(lengths) != tokens:
+        return None
+    return lengths
+
+
+class PrefillGraphs:
+    """Capture repeated layouts only within the first eligible calls. Never pad or evict graphs."""
+
+    def __init__(self, capacity=None, window=None, max_tokens=2048):
+        self.share_scratch = os.getenv("RQ_SM120_PREFILL_GRAPH_SHARED") == "1"
+        self.scratch = None
+        if capacity is None:
+            capacity = int(os.getenv("RQ_SM120_PREFILL_GRAPH_CAPACITY", "2"))
+            limit = 64 if self.share_scratch else 10
+            if not 1 <= capacity <= limit:
+                raise ValueError(f"RQ_SM120_PREFILL_GRAPH_CAPACITY must be in [1, {limit}]")
+        if window is None:
+            # Number of eligible calls, not a delay. Serve every miss eagerly.
+            window = int(os.getenv("RQ_SM120_PREFILL_GRAPH_WINDOW", "32"))
+            if not 32 <= window <= 1024:
+                raise ValueError("RQ_SM120_PREFILL_GRAPH_WINDOW must be in [32, 1024]")
+        self.capacity = capacity
+        self.remaining = window
+        self.max_tokens = max_tokens
+        self.seen = Counter()
+        self.entries = {}
+        self.owner = None
+
+    def run(self, a, impl, kv, hidden, forward):
+        from rtp_llm.models_py.modules.factory.attention.cuda_impl.py_flashinfer_mha import (
+            PyFlashinferPrefillImpl,
+        )
+
+        if (
+            type(impl) is not PyFlashinferPrefillImpl
+            or impl.fmha_impl.q_dtype != torch.bfloat16
+            or impl.fmha_impl.kv_dtype != torch.bfloat16
+            or os.getenv("RQ_LEGACY_NUMERICS") == "1"
+            or not torch.is_inference_mode_enabled()
+            or not impl.need_rope_kv_cache
+            or kv is None
+            or not hidden.is_cuda
+            or hidden.dtype != torch.bfloat16
+            or hidden.ndim != 2
+            or hidden.size(0) > self.max_tokens
+            or torch.cuda.is_current_stream_capturing()
+        ):
+            return None
+        key = _layout(a, hidden.size(0))
+        if key is None:
+            return None
+        stream = torch.cuda.current_stream(hidden.device)
+        signature = (threading.get_ident(), hidden.device, stream.cuda_stream, id(kv))
+        if self.owner is None:
+            self.owner = signature
+        if self.owner != signature:
+            return None
+        p = impl.fmha_params
+        pages = p.page_indice_d
+        if pages.numel() != sum(
+            (n + impl.fmha_impl.page_size - 1) // impl.fmha_impl.page_size for n in key
+        ):
+            return None
+        may_capture = self.remaining > 0 and len(self.entries) < self.capacity
+        if may_capture:
+            self.remaining -= 1
+        entry = self.entries.get(key)
+        if entry is not None:
+            if entry.pages.shape != pages.shape or entry.hidden.shape != hidden.shape:
+                return None
+            return entry.run(hidden, pages)
+        if not may_capture:
+            return None
+        self.seen[key] += 1
+        if self.seen[key] < 3:
+            return None
+
+        if self.share_scratch:
+            # Only this model, worker and stream replay these graphs. The
+            # private capture stream waits on that owner below, and the owner
+            # joins it before replay. Never lend the scratch to eager or decode.
+            if torch.cuda.get_device_capability(hidden.device) != (12, 0):
+                return None
+            if torch.cuda.mem_get_info(hidden.device)[0] < 2 * 1024**3:
+                self.remaining = 0
+                logging.warning("RQ Prefill stopped new captures below 2 GiB free")
+                return None
+            if self.scratch is None:
+                self.scratch = torch.empty_like(impl.fmha_impl.g_workspace_buffer)
+            if not impl.fmha_impl.use_graph_scratch(self.scratch):
+                return None
+
+        # The ragged plan is immutable for this *ordered* length tuple. The
+        # only varying KV writer field is page_indice_d. Clone page IDs into
+        # captured storage on every replay, even with identical input lengths.
+        # Use the retained MLA buffer, not request-owned cu_seqlens which
+        # may be recycled before the next graph replay.
+        impl.fmha_impl.plan_ragged(p.qo_indptr_d, a.dtype)
+        graph = torch.cuda.CUDAGraph()
+        capture = torch.cuda.Stream(device=hidden.device)
+        capture.wait_stream(stream)
+        with torch.cuda.stream(capture):
+            buf = hidden.clone()
+            # Warm libraries on the capture stream. The same pages are then
+            # overwritten by the first replay before the result is consumed.
+            forward(buf)
+            graph.capture_begin(capture_error_mode="thread_local")
+            try:
+                out = forward(buf)
+            finally:
+                graph.capture_end()
+        stream.wait_stream(capture)
+        entry = _Replay(
+            graph, buf, out, pages,
+            (capture, impl.fmha_impl, impl.rope_impl, p, kv),
+        )
+        self.entries[key] = entry
+        logging.info("RQ_PREFILL_CAPTURE tokens=%d batch=%d", hidden.size(0), len(key))
+        return entry.run(hidden, pages)

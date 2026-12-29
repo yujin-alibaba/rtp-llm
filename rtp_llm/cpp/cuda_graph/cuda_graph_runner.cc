@@ -870,6 +870,15 @@ bool CudaGraphRunner::tryGetRealGraphDecodeBatchSize(const PyModelInputs& inputs
                             capture_range_.back());
         return false;
     }
+    // SM120 FlashInfer appends KV for every captured row. Slicing the output
+    // cannot undo a padded row writing through stale host page IDs. Use the
+    // existing eager path on misses, also preserving the real BF16 GEMM shape.
+    if (*it != cuda_graph_bs && !inputs.attention_inputs.is_prefill && !is_target_verify_) {
+        const char* split_kv = std::getenv("RQ_SM120_FLASHINFER_DECODE_KV");
+        if (split_kv && std::strcmp(split_kv, "1") == 0) {
+            return false;
+        }
+    }
     state.current_real_graph_bs = *it;
     RTP_LLM_LOG_DEBUG(
         "batch size used in replay: %d (graph key %d)", state.current_batch_size, state.current_real_graph_bs);

@@ -92,3 +92,34 @@ py_test (
    tags = ["open_skip", "H20"],
    exec_properties = {'gpu':'H20'},
 )
+py_test(
+    name = "rq_cascade_projection_test",
+    srcs = ["rq_cascade_projection_test.py"],
+    main = "rq_cascade_projection_test.py",
+    deps = py_test_deps + ["//rtp_llm:testlib"] + flashinfer_deps,
+    tags = ["manual", "sm12x"],
+)
+
+py_test(
+    name = "rq_fp8_test",
+    srcs = ["rq_fp8_test.py"],
+    main = "rq_fp8_test.py",
+    deps = py_test_deps + ["//rtp_llm:testlib"] + flashinfer_deps,
+    tags = ["manual", "sm12x"],
+)
+
+py_test(
+    name = "rq_precision_test",
+    srcs = ["rq_precision_test.py"],
+    main = "rq_precision_test.py",
+    deps = py_test_deps + ["//rtp_llm:testlib"] + flashinfer_deps,
+    tags = ["manual", "sm12x"],
+)
+
+py_test(
+    name = "rq_pipeline_test",
+    srcs = ["rq_pipeline_test.py"],
+    main = "rq_pipeline_test.py",
+    deps = py_test_deps + ["//rtp_llm:testlib"] + flashinfer_deps,
+    tags = ["manual", "sm12x"],
+)

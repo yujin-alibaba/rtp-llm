@@ -1,0 +1,190 @@
+import unittest
+from argparse import Namespace
+
+from rtp_llm.server.server_args.rq_sm120_preset import (
+    PRESET,
+    apply_rq_sm120_preset,
+    bound_rq_decode_graphs,
+    validate_rq_sm120_args,
+    validate_rq_profile,
+)
+
+
+class RqPresetTest(unittest.TestCase):
+    def test_rq_pg_contracts(self):
+        for profile in ("rq", "pg"):
+            pg = profile == "pg"
+            env = {"RQ_PROFILE": profile}
+            self.assertFalse(apply_rq_sm120_preset(env))
+            self.assertNotIn("RQ_SM120_DUAL_STREAM", env)
+            for key in ("ENABLE_PROMPT_GENERATOR", "ENABLE_OUTPUT_VOCAB_PRUNING",
+                        "RQ_COMPACT_CSR", "RQ_LEGACY_MASKED_NORMALIZATION"):
+                self.assertEqual(env[key], str(int(pg)))
+                with self.assertRaisesRegex(ValueError, key):
+                    apply_rq_sm120_preset({**env, key: str(int(not pg))})
+            args = Namespace(enable_prompt_generator=pg, enable_output_vocab_pruning=pg)
+            validate_rq_profile(args, env)
+            args.enable_prompt_generator = not pg
+            with self.assertRaises(ValueError):
+                validate_rq_profile(args, env)
+
+    def test_grouped_settings(self):
+        for mode in ("single", "throughput"):
+            env = {"RQ_PROFILE": "pg", "RQ_SM120_MODE": mode, "RQ_ENABLE_CASCADE_GRAPH": "1",
+                   "RQ_SM120_KV_COPY": "tail", "RQ_SM120_BEAM_IO": "packed"}
+            self.assertTrue(apply_rq_sm120_preset(env))
+            self.assertEqual(env["RQ_SM120_DUAL_SINGLE_PREFILL"], str(int(mode == "single")))
+            self.assertEqual(env["RQ_SM120_BEAM_PACK_OUTPUT"], "1")
+            self.assertEqual(env["RQ_SM120_KV_DELTA"], "0")
+            self.assertNotIn("RQ_SM120_COMPACT_DECODE_WORKSPACE", env)
+            again = env.copy()
+            apply_rq_sm120_preset(again)
+            self.assertEqual(again, env)
+        for bad in ({"RQ_SM120_KV_COPY": "typo"}, {"RQ_PROFILE": "typo"},
+                    {"RQ_SM120_MODE": "off", PRESET: "1"},
+                    {"RQ_SM120_BEAM_IO": "off", "RQ_SM120_BEAM_ASYNC_IO": "1"},
+                    {"RQ_SM120_COMPACT_DECODE_WORKSPACE": "1"}):
+            snapshot = bad.copy()
+            with self.assertRaises(ValueError):
+                apply_rq_sm120_preset(bad)
+            self.assertEqual(snapshot, bad)
+
+    def test_single_prefill_replay(self):
+        env = {"RQ_PROFILE": "rq", "RQ_SM120_MODE": "replay"}
+        apply_rq_sm120_preset(env)
+        self.assertEqual(env["RQ_SM120_DUAL_SINGLE_PREFILL"], "1")
+        self.assertEqual(env["RQ_SM120_BEAM_PACK_OUTPUT"], "1")
+        self.assertEqual(env["RQ_SM120_PREFILL_GRAPH_SHARED"], "1")
+        self.assertEqual(env["RQ_SM120_PREFILL_GRAPH_CAPACITY"], "64")
+        self.assertEqual(env["RQ_SM120_PREFILL_GRAPH_WINDOW"], "512")
+        self.assertEqual(env["RQ_LEGACY_MASKED_NORMALIZATION"], "0")
+        self.assertNotIn("KV_CACHE_MEM_MB", env)
+        self.assertNotIn("CUDA_MPS_PIPE_DIRECTORY", env)
+
+    def test_default_off(self):
+        for given in ({}, {PRESET: "0", "RQ_FP8_ENABLE": "1"}):
+            env = given.copy()
+            self.assertFalse(apply_rq_sm120_preset(env))
+            self.assertEqual(env, given)
+
+    def test_exact_widths_and_dependent_flags(self):
+        env = {PRESET: "1"}
+        self.assertTrue(apply_rq_sm120_preset(env))
+        self.assertEqual(
+            list(map(int, env["DECODE_CAPTURE_CONFIG"].split(","))),
+            [*range(1, 101), 200, 300, 400],
+        )
+        for flag in ("DUAL_STREAM", "KV_TAIL_COPY", "CSR_ASYNC_UPLOAD",
+                     "REFRESH_DECODE_PLAN", "KV_DELTA"):
+            self.assertEqual(env["RQ_SM120_" + flag], "1")
+        self.assertEqual(env["RQ_ENABLE_CASCADE_GRAPH"], "0")
+        self.assertNotIn("KV_CACHE_MEM_MB", env)
+        self.assertNotIn("MAX_BATCH_SIZE", env)
+        self.assertNotIn("RQ_FP8_ENABLE", env)
+
+    def test_throughput_requires_both_flags(self):
+        flag = "RQ_SM120_BF16_THROUGHPUT"
+        only = {flag: "1"}
+        self.assertFalse(apply_rq_sm120_preset(only))
+        self.assertEqual(only, {flag: "1"})
+        for value in ("0", "1", "0"):
+            env = {PRESET: "1", flag: value}
+            apply_rq_sm120_preset(env)
+            self.assertNotIn("CONCURRENCY_LIMIT", env)
+            self.assertNotIn("MAX_BATCH_SIZE", env)
+            enabled = value == "1"
+            self.assertEqual(env["RQ_SM120_DUAL_SINGLE_PREFILL"], "0" if enabled else "1")
+            self.assertEqual(env.get("RQ_SM120_DEFER_PREFILL_PLAN"), "1" if enabled else None)
+            widths = list(map(int, env["DECODE_CAPTURE_CONFIG"].split(",")))
+            self.assertEqual(widths, [*range(1, 101), *range(200, 601 if enabled else 401, 100)])
+            hw = Namespace(enable_cuda_graph=True, decode_capture_batch_sizes=widths)
+            cfg = Namespace(py_hw_kernel_config=hw, concurrency_config=Namespace(concurrency_limit=300))
+            bound_rq_decode_graphs(cfg)
+            self.assertEqual(hw.decode_capture_batch_sizes, [*range(1, 101), 200, 300])
+
+    def test_throughput_respects_explicit_overrides(self):
+        env = {PRESET: "1", "RQ_SM120_BF16_THROUGHPUT": "1",
+               "RQ_SM120_DUAL_SINGLE_PREFILL": "1", "DECODE_CAPTURE_CONFIG": "77",
+               "RQ_SM120_DEFER_PREFILL_PLAN": "0", "CONCURRENCY_LIMIT": "99"}
+        original = env.copy()
+        apply_rq_sm120_preset(env)
+        self.assertTrue(original.items() <= env.items())
+        snapshot = env.copy()
+        apply_rq_sm120_preset(env)
+        self.assertEqual(env, snapshot)
+
+    def test_explicit_overrides_and_reentry(self):
+        given = {
+            PRESET: "1",
+            "ENABLE_CUDA_GRAPH": "0",
+            "DECODE_CAPTURE_CONFIG": "100,200",
+            "RQ_SM120_COMPACT_DECODE_WORKSPACE": "0",
+            "RQ_SM120_DUAL_STREAM": "0",
+            "RQ_SM120_KV_TAIL_COPY": "0",
+            "KV_CACHE_MEM_MB": "4096",
+        }
+        env = given.copy()
+        apply_rq_sm120_preset(env)
+        self.assertTrue(given.items() <= env.items())
+        snapshot = env.copy()
+        apply_rq_sm120_preset(env)
+        self.assertEqual(env, snapshot)
+
+    def test_incompatible_overrides_are_atomic(self):
+        for key, val in (
+            ("RQ_ENABLE_CASCADE_GRAPH", "1"),
+            ("RQ_SM120_REFRESH_DECODE_PLAN", "0"),
+            ("RQ_SM120_FLASHINFER_DECODE_KV", "0"),
+            ("RQ_SM120_PREFILL_PLAN", "fp8"),
+            ("RQ_SM120_DECODE_PLAN", "nvfp4"),
+            ("RQ_SM120_XQA", "1"),
+        ):
+            env = {PRESET: "1", key: val}
+            with self.assertRaisesRegex(ValueError, key):
+                apply_rq_sm120_preset(env)
+            self.assertEqual(env, {PRESET: "1", key: val})
+
+    def test_rq_graph_capacity(self):
+        hw = Namespace(enable_cuda_graph=True, decode_capture_batch_sizes=[])
+        cfg = Namespace(
+            py_hw_kernel_config=hw,
+            concurrency_config=Namespace(concurrency_limit=128),
+        )
+        for limit in (1, 32, 100, 128, 200, 300, 400, 1024):
+            env = {PRESET: "1"}
+            apply_rq_sm120_preset(env)
+            requested = list(map(int, env["DECODE_CAPTURE_CONFIG"].split(",")))
+            hw.decode_capture_batch_sizes = requested.copy()
+            cfg.concurrency_config.concurrency_limit = limit
+            bound_rq_decode_graphs(cfg)
+            bound_rq_decode_graphs(cfg)
+            self.assertEqual(hw.decode_capture_batch_sizes, [n for n in requested if n <= limit])
+            self.assertEqual(cfg.concurrency_config.concurrency_limit, limit)
+
+    def test_rq_graph_overrides(self):
+        hw = Namespace(enable_cuda_graph=True, decode_capture_batch_sizes=[])
+        cfg = Namespace(
+            py_hw_kernel_config=hw,
+            concurrency_config=Namespace(concurrency_limit=128),
+        )
+        bound_rq_decode_graphs(cfg)
+        self.assertEqual(hw.decode_capture_batch_sizes, [])
+        hw.decode_capture_batch_sizes = [64, 128, 200]
+        bound_rq_decode_graphs(cfg)
+        self.assertEqual(hw.decode_capture_batch_sizes, [64, 128])
+        hw.decode_capture_batch_sizes = [200, 300]
+        with self.assertRaisesRegex(ValueError, "concurrency_limit=128"):
+            bound_rq_decode_graphs(cfg)
+        hw.enable_cuda_graph = False
+        bound_rq_decode_graphs(cfg)
+        self.assertEqual(hw.decode_capture_batch_sizes, [200, 300])
+
+    def test_final_cli_values(self):
+        validate_rq_sm120_args(Namespace(enable_xqa=False, act_type="BF16"))
+        for xqa, dtype in ((True, "bf16"), (False, "fp16")):
+            with self.assertRaisesRegex(ValueError, PRESET):
+                validate_rq_sm120_args(Namespace(enable_xqa=xqa, act_type=dtype))
+
+
+if __name__ == "__main__":
+    unittest.main()

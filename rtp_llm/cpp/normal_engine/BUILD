@@ -33,6 +33,7 @@ cc_library(
         "@havenask//aios/autil:lock_free",
     ] + select({
         "//:using_cuda": [
+            "//rtp_llm/models_py/bindings/common/kernels:kernels_copy",
             "//rtp_llm/models_py/bindings/cuda/ops:standalone_ops",
             "//rtp_llm/models_py/bindings/cuda/kernels:mtp_target_verify_prepare",
             "//rtp_llm/cpp/cuda_graph:cuda_graph_impl",

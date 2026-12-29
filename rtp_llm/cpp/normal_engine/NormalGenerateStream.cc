@@ -3,6 +3,8 @@
 #include <algorithm>
 #include <chrono>
 #include "rtp_llm/cpp/utils/ProfilingScope.h"
+#include <cstdlib>
+#include <cstring>
 
 namespace rtp_llm {
 
@@ -167,11 +169,24 @@ GenerateOutputs NormalGenerateStream::prepareGenerateOutput(const StreamUpdateIn
     generate_results.request_id = request_id_;
     torch::Tensor all_hidden_states_cpu;
 
-    // CompleteTokenIds has already applied this step, so currentBatchSize is the output row count.
-    for (int i = 0; i < currentBatchSize(); i++) {
+    const int output_batch_size = currentBatchSize();
+    static const bool batch_ids = [] {
+        const auto* v = std::getenv("RQ_SM120_BEAM_OUTPUT_VIEWS");
+        return v && std::strcmp(v, "1") == 0;
+    }();
+    std::vector<torch::Tensor> rows;
+    if (batch_ids && hasNumBeams() && !isStreaming() && output_batch_size > 1 && output_len > 0) {
+        generate_results.generate_outputs.reserve(output_batch_size);
+        // Each view owns a reference to the same allocation but has a private
+        // token range. Never return a view into the mutable stream token buffer.
+        rows = torch::empty({output_batch_size, 1, int64_t(output_len)}, torch::kInt32).unbind(0);
+    }
+    for (int i = 0; i < output_batch_size; i++) {
+
         GenerateOutput generate_output;
         generate_output.aux_info.iter_count = iter_count_;
-        generate_output.output_ids          = torch::empty({1, (int64_t)output_len}, torch::kInt32);
+        generate_output.output_ids = rows.empty() ? torch::empty({1, int64_t(output_len)}, torch::kInt32) :
+                                                   std::move(rows[i]);
         generate_output.finished            = isSubGenerateDoneWithoutLock(i);
 
         // TODO(xinfei.sxf) optimize this copy : only copy last token

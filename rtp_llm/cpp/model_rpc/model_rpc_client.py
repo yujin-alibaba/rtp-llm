@@ -43,7 +43,7 @@ from rtp_llm.utils.grpc_util import (
 
 MAX_GRPC_TIMEOUT_SECONDS = 3600
 ENABLE_BATCHED_TERMINAL_OUTPUT = (
-    os.environ.get("RTP_LLM_BATCHED_TERMINAL_OUTPUT", "1") == "1"
+    os.environ.get("RTP_LLM_BATCHED_TERMINAL_OUTPUT", os.getenv("RQ_FAST_BEAM_RESPONSE", "1")) == "1"
 )
 JsonableOption = Optional[Union[str, Dict[str, Any], bool]]
 

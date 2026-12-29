@@ -83,6 +83,15 @@ class CausalAttention(nn.Module):
         qkv = self.qkv_proj(hidden_states)
         if self.qk_fuse_norm is not None:
             qkv = self.qk_fuse_norm(qkv)
+        if (
+            getattr(self, "rq_merge_o", False) and gate is None and self.tp_size == 1
+            and hasattr(fmha_impl, "supports_rq_merge_o")
+            and fmha_impl.supports_rq_merge_o(self.o_proj.source.size(1))
+        ):
+            projected = fmha_impl.forward(
+                qkv, kv_cache, self.layer_idx, projection=self.o_proj
+            )
+            return projected.reshape(*input_shape, self.o_proj.source.size(0))
         attn_output = fmha_impl.forward(qkv, kv_cache, self.layer_idx)
         attn_output = attn_output.reshape(*input_shape, -1).contiguous()
         if gate is not None:

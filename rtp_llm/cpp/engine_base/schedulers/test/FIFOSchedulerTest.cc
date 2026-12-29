@@ -3,6 +3,8 @@
 #include <limits>
 #include <memory>
 #include <numeric>
+#include <cstdlib>
+#include <string>
 #include "torch/all.h"
 #include "gmock/gmock-actions.h"
 #include "gmock/gmock-function-mocker.h"
@@ -2593,6 +2595,77 @@ TEST_F(FIFOSchedulerTest, testPrefillFirstForceBatchGroupComplete) {
     ASSERT_EQ(scheduler.waitingStreamsSize(), 0);
     ASSERT_EQ(scheduler.runningStreamsSize(), 0);
     ASSERT_EQ(scheduler.pendingDecodeStreamsSize(), 3);
+}
+
+TEST_F(FIFOSchedulerTest, rqDualStreamOnlyPairsReadyHeadWithLastDecode) {
+    auto cache = make_shared<KVCacheManager>(makeMhaCacheConfig(1, 32, 1, 4, 8, DataType::TYPE_FP16));
+    ASSERT_TRUE(cache->init());
+    ResourceContext resource;
+    resource.cache_manager = cache;
+    ModelConfig model;
+    model.max_seq_len = 128;
+    RuntimeConfig runtime;
+    runtime.max_generate_batch_size                     = 8;
+    runtime.fifo_scheduler_config.max_batch_tokens_size = 128;
+    auto make_stream = [&]() -> GenerateStreamPtr {
+        auto query                             = make_shared<GenerateInput>();
+        query->input_ids                       = torch::tensor({1, 2, 3}, torch::kInt32);
+        query->generate_config                 = make_shared<GenerateConfig>();
+        query->generate_config->num_beams      = 2;
+        query->generate_config->max_new_tokens = 3;
+        return make_shared<NormalGenerateStream>(query, model, runtime, resource, nullptr);
+    };
+    // Run in separate processes with RQ_SM120_DUAL_SINGLE_PREFILL unset and set to 1.
+    const char* flag = std::getenv("RQ_SM120_DUAL_SINGLE_PREFILL");
+    const bool single = flag && std::string(flag) == "1";
+    for (int scenario = 0; scenario < 3; ++scenario) {
+        const bool enabled = scenario != 0;
+        const bool backlog = scenario == 2;
+        const bool paired  = enabled && (!backlog || single);
+        FIFOScheduler scheduler(runtime, model, PDSepConfig{}, ParallelismConfig{}, ModelSpecificConfig{}, cache);
+        if (enabled) {
+            scheduler.enableRqDualStream();
+        }
+        auto active = make_stream();
+        auto head   = make_stream();
+        auto tail   = make_stream();
+        ASSERT_TRUE(scheduler.enqueue(active).ok());
+        auto first = scheduler.schedule();
+        ASSERT_TRUE(first.ok());
+        ASSERT_EQ(first.value().size(), 1);
+        active->setIsContextStream(false);
+        active->setSeqLength(active->inputLength() + 1);
+        ASSERT_TRUE(scheduler.enqueue(head).ok());
+        if (backlog) {
+            ASSERT_TRUE(scheduler.enqueue(tail).ok());
+        }
+        auto early = scheduler.schedule();
+        ASSERT_TRUE(early.ok());
+        ASSERT_EQ(early.value().size(), 1);
+        ASSERT_EQ(scheduler.waitingStreamsSize(), backlog ? 2 : 1);
+        active->setSeqLength(active->inputLength() + 2);
+        auto last = scheduler.schedule();
+        ASSERT_TRUE(last.ok());
+        ASSERT_EQ(last.value().size(), paired ? 2 : 1);
+        ASSERT_EQ(last.value().front(), active);
+        ASSERT_EQ(last.value().back(), paired ? head : active);
+        ASSERT_EQ(scheduler.waitingStreamsSize(), (backlog ? 2 : 1) - int(paired));
+        ASSERT_TRUE(scheduler.stop().ok());
+    }
+    for (bool dual : {false, true}) {
+        FIFOScheduler scheduler(runtime, model, PDSepConfig{}, ParallelismConfig{}, ModelSpecificConfig{}, cache);
+        if (dual) scheduler.enableRqDualStream();
+        auto head = make_stream();
+        auto next = make_stream();
+        ASSERT_TRUE(scheduler.enqueue(head).ok());
+        ASSERT_TRUE(scheduler.enqueue(next).ok());
+        auto result = scheduler.schedule();
+        ASSERT_TRUE(result.ok());
+        ASSERT_EQ(result.value().front(), head);
+        ASSERT_EQ(result.value().size(), dual && single ? 1 : 2);
+        ASSERT_EQ(scheduler.waitingStreamsSize(), dual && single ? 1 : 0);
+        ASSERT_TRUE(scheduler.stop().ok());
+    }
 }
 
 }  // namespace rtp_llm
